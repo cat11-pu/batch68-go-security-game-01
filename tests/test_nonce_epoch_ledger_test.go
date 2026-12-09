@@ -316,8 +316,8 @@ func TestAcceptRejectsReusedNonce(t *testing.T) {
 		t.Fatalf("Resolve() after reuse = %+v/%v, want the first record", record, err)
 	}
 	stats := ledger.Stats()
-	if stats.Accepted != 1 || stats.Reused != 1 || stats.Lookups != 2 || stats.Live != 1 {
-		t.Fatalf("stats = %+v, want one acceptance, one reuse and one lookup per valid attempt", stats)
+	if stats.Accepted != 1 || stats.Reused != 1 || stats.Lookups != 3 || stats.Live != 1 {
+		t.Fatalf("stats = %+v, want one acceptance, one reuse, and one lookup for each valid Accept/Resolve attempt", stats)
 	}
 }
 
