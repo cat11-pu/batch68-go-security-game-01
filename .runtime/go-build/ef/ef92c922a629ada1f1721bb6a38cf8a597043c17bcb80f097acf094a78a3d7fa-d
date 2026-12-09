@@ -1,0 +1,2 @@
+./acceptance_wireguard_test.go
+./test_wireguard_cookie_handshake_test.go
