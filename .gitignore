@@ -1,0 +1,5 @@
+.gocache/
+.gotmp/
+/mac74373verify
+/tests.test
+*.test
