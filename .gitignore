@@ -1,0 +1,5 @@
+/.build-cache/
+/.build-gopath/
+/.build-tmp/
+/.runtime/
+*.test
