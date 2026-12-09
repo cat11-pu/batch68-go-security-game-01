@@ -1,13 +1,11 @@
 package task
 
 import (
+	"encoding/json"
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented is returned by every skeleton method until the supervisor
-// behaviour described by the method comments is implemented.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while registering notification descriptors, binding target
 // processes and threads, and adjudicating queued notifications.
@@ -184,20 +182,154 @@ type SupervisorStats struct {
 // SeccompNotifySupervisor owns notification descriptors, target bindings, the
 // pending notification queue and the ordered response queue.
 type SeccompNotifySupervisor struct {
-	cfg SeccompConfig
-	mu  sync.Mutex
+	cfg             SeccompConfig
+	mu              sync.Mutex
+	closed          bool
+	listeners       map[string]*listener
+	fdToID          map[int]string
+	targetOwner     map[TargetRef]string
+	seen            map[uint64]struct{}
+	nextListenerGen uint64
+	pending         int
+	received        uint64
+	allowed         uint64
+	denied          uint64
+	timedOut        uint64
+	driftRejects    uint64
+	closedPending   uint64
+	responses       uint64
+}
+
+// listener is the internal state of one registered notification descriptor.
+type listener struct {
+	id             string
+	fd             int
+	generation     uint64
+	active         bool
+	bindings       map[TargetRef]uint64
+	nextBindingGen uint64
+	queue          []*entry
+	nextSeq        uint64
+	pendingCount   int
+	received       uint64
+	responses      uint64
+}
+
+func (l *listener) state() ListenerState {
+	return ListenerState{
+		ID:         l.id,
+		FD:         l.fd,
+		Generation: l.generation,
+		Active:     l.active,
+		Targets:    len(l.bindings),
+		Pending:    l.pendingCount,
+		Received:   l.received,
+		Responses:  l.responses,
+	}
+}
+
+// entry is one queued notification: either unresolved, or resolved and still
+// waiting behind an earlier unresolved notification in receive order.
+type entry struct {
+	id         uint64
+	target     TargetRef
+	syscall    string
+	obs        Observation
+	seq        uint64
+	receivedAt int64
+	deadline   int64
+	state      RequestState
+	verdict    Verdict
+	reason     string
+}
+
+func (e *entry) pendingRequest(listenerID string) PendingRequest {
+	return PendingRequest{
+		NotificationID: e.id,
+		ListenerID:     listenerID,
+		Target:         e.target,
+		Syscall:        e.syscall,
+		Observation:    e.obs,
+		Sequence:       e.seq,
+		ReceivedAt:     e.receivedAt,
+		Deadline:       e.deadline,
+		State:          e.state,
+		Verdict:        e.verdict,
+		Reason:         e.reason,
+	}
+}
+
+func normalizeConfig(cfg SeccompConfig) SeccompConfig {
+	if cfg.MaxListeners <= 0 {
+		cfg.MaxListeners = 16
+	}
+	if cfg.MaxTargets <= 0 {
+		cfg.MaxTargets = 32
+	}
+	if cfg.MaxPending <= 0 {
+		cfg.MaxPending = 64
+	}
+	if cfg.DefaultTimeout <= 0 {
+		cfg.DefaultTimeout = 8
+	}
+	return cfg
+}
+
+func validVerdict(v Verdict) bool {
+	return v == VerdictAllow || v == VerdictDeny || v == VerdictContinue
 }
 
 // NewSeccompNotifySupervisor builds a supervisor with the supplied bounds.
 // Zero or negative bounds are normalised by Config: 16 listeners, 32 targets
 // per listener, 64 pending notifications and a default timeout of 8 ticks.
 func NewSeccompNotifySupervisor(cfg SeccompConfig) *SeccompNotifySupervisor {
-	return &SeccompNotifySupervisor{cfg: cfg}
+	return &SeccompNotifySupervisor{
+		cfg:             normalizeConfig(cfg),
+		listeners:       make(map[string]*listener),
+		fdToID:          make(map[int]string),
+		targetOwner:     make(map[TargetRef]string),
+		seen:            make(map[uint64]struct{}),
+		nextListenerGen: 1,
+	}
 }
 
 // Config returns the resolved bounds.
 func (s *SeccompNotifySupervisor) Config() (SeccompConfig, error) {
-	return SeccompConfig{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg, nil
+}
+
+// emitReady emits resolved notifications from the head of the receive order
+// and stops at the first unresolved one. The caller must hold the lock.
+func (s *SeccompNotifySupervisor) emitReady(l *listener) []NotifyResponse {
+	var out []NotifyResponse
+	for len(l.queue) > 0 && l.queue[0].state != StatePending {
+		e := l.queue[0]
+		l.queue[0] = nil
+		l.queue = l.queue[1:]
+		out = append(out, NotifyResponse{
+			NotificationID: e.id,
+			ListenerID:     l.id,
+			Sequence:       e.seq,
+			Verdict:        e.verdict,
+			Reason:         e.reason,
+		})
+		l.responses++
+		s.responses++
+	}
+	return out
+}
+
+// failClosedLocked fails one unresolved notification closed as a deny with
+// the supplied reason. The caller must hold the lock.
+func (s *SeccompNotifySupervisor) failClosedLocked(l *listener, e *entry, reason string) {
+	e.state = StateFailedClosed
+	e.verdict = VerdictDeny
+	e.reason = reason
+	l.pendingCount--
+	s.pending--
+	s.closedPending++
 }
 
 // RegisterListener installs one notification descriptor. The identifier must
@@ -207,7 +339,36 @@ func (s *SeccompNotifySupervisor) Config() (SeccompConfig, error) {
 // registration has generation 1 and later registrations increase it. A new
 // listener is active with no targets and no pending notifications.
 func (s *SeccompNotifySupervisor) RegisterListener(spec ListenerSpec) (ListenerState, error) {
-	return ListenerState{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ListenerState{}, ErrSupervisorClosed
+	}
+	if spec.ID == "" || spec.FD <= 0 {
+		return ListenerState{}, ErrInvalidDescriptor
+	}
+	if _, ok := s.listeners[spec.ID]; ok {
+		return ListenerState{}, ErrDuplicateListener
+	}
+	if _, ok := s.fdToID[spec.FD]; ok {
+		return ListenerState{}, ErrDuplicateListener
+	}
+	if len(s.listeners) >= s.cfg.MaxListeners {
+		return ListenerState{}, ErrListenerBudget
+	}
+	l := &listener{
+		id:             spec.ID,
+		fd:             spec.FD,
+		generation:     s.nextListenerGen,
+		active:         true,
+		bindings:       make(map[TargetRef]uint64),
+		nextBindingGen: 1,
+		nextSeq:        1,
+	}
+	s.nextListenerGen++
+	s.listeners[spec.ID] = l
+	s.fdToID[spec.FD] = spec.ID
+	return l.state(), nil
 }
 
 // UnregisterListener removes a listener and its bindings. Every unresolved
@@ -216,18 +377,55 @@ func (s *SeccompNotifySupervisor) RegisterListener(spec ListenerSpec) (ListenerS
 // returned. A missing listener reports ErrListenerNotFound and a shut-down
 // supervisor reports ErrSupervisorClosed.
 func (s *SeccompNotifySupervisor) UnregisterListener(listenerID string) ([]NotifyResponse, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrSupervisorClosed
+	}
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return nil, ErrListenerNotFound
+	}
+	for _, e := range l.queue {
+		if e.state == StatePending {
+			s.failClosedLocked(l, e, ReasonListenerClosed)
+		}
+	}
+	responses := s.emitReady(l)
+	for target := range l.bindings {
+		delete(s.targetOwner, target)
+	}
+	delete(s.listeners, listenerID)
+	delete(s.fdToID, l.fd)
+	return responses, nil
 }
 
 // Listener reports one listener. Listeners stay visible, but inactive, after
 // Shutdown.
 func (s *SeccompNotifySupervisor) Listener(listenerID string) (ListenerState, error) {
-	return ListenerState{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return ListenerState{}, ErrListenerNotFound
+	}
+	return l.state(), nil
 }
 
 // Listeners reports every registered listener ordered by identifier.
 func (s *SeccompNotifySupervisor) Listeners() ([]ListenerState, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]string, 0, len(s.listeners))
+	for id := range s.listeners {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]ListenerState, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, s.listeners[id].state())
+	}
+	return out, nil
 }
 
 // BindTarget attaches a target process and thread to a listener. PID and TID
@@ -237,7 +435,32 @@ func (s *SeccompNotifySupervisor) Listeners() ([]ListenerState, error) {
 // of MaxTargets. Binding
 // generations start at 1 and increase in successful bind order.
 func (s *SeccompNotifySupervisor) BindTarget(listenerID string, target TargetRef) (TargetBinding, error) {
-	return TargetBinding{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return TargetBinding{}, ErrSupervisorClosed
+	}
+	if target.PID <= 0 || target.TID <= 0 {
+		return TargetBinding{}, ErrInvalidTarget
+	}
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return TargetBinding{}, ErrListenerNotFound
+	}
+	if _, ok := l.bindings[target]; ok {
+		return TargetBinding{}, ErrDuplicateTarget
+	}
+	if _, ok := s.targetOwner[target]; ok {
+		return TargetBinding{}, ErrTargetBusy
+	}
+	if len(l.bindings) >= s.cfg.MaxTargets {
+		return TargetBinding{}, ErrTargetBudget
+	}
+	generation := l.nextBindingGen
+	l.nextBindingGen++
+	l.bindings[target] = generation
+	s.targetOwner[target] = listenerID
+	return TargetBinding{Target: target, Generation: generation}, nil
 }
 
 // UnbindTarget removes a binding and fails every pending notification of that
@@ -246,18 +469,63 @@ func (s *SeccompNotifySupervisor) BindTarget(listenerID string, target TargetRef
 // one stays queued until the earlier one is resolved. A missing binding reports
 // ErrTargetNotFound.
 func (s *SeccompNotifySupervisor) UnbindTarget(listenerID string, target TargetRef) ([]NotifyResponse, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrSupervisorClosed
+	}
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return nil, ErrListenerNotFound
+	}
+	if _, ok := l.bindings[target]; !ok {
+		return nil, ErrTargetNotFound
+	}
+	delete(l.bindings, target)
+	delete(s.targetOwner, target)
+	for _, e := range l.queue {
+		if e.state == StatePending && e.target == target {
+			s.failClosedLocked(l, e, ReasonTargetExit)
+		}
+	}
+	return s.emitReady(l), nil
 }
 
 // Binding reports one target binding.
 func (s *SeccompNotifySupervisor) Binding(listenerID string, target TargetRef) (TargetBinding, error) {
-	return TargetBinding{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return TargetBinding{}, ErrListenerNotFound
+	}
+	generation, ok := l.bindings[target]
+	if !ok {
+		return TargetBinding{}, ErrTargetNotFound
+	}
+	return TargetBinding{Target: target, Generation: generation}, nil
 }
 
 // Bindings reports the target bindings of one listener ordered by PID and then
 // by TID.
 func (s *SeccompNotifySupervisor) Bindings(listenerID string) ([]TargetBinding, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return nil, ErrListenerNotFound
+	}
+	out := make([]TargetBinding, 0, len(l.bindings))
+	for target, generation := range l.bindings {
+		out = append(out, TargetBinding{Target: target, Generation: generation})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Target.PID != out[j].Target.PID {
+			return out[i].Target.PID < out[j].Target.PID
+		}
+		return out[i].Target.TID < out[j].Target.TID
+	})
+	return out, nil
 }
 
 // Receive accepts one kernel notification. The listener must exist, the
@@ -270,7 +538,49 @@ func (s *SeccompNotifySupervisor) Bindings(listenerID string) ([]TargetBinding, 
 // more receive is rejected with ErrPendingLimit instead of being dropped
 // silently.
 func (s *SeccompNotifySupervisor) Receive(listenerID string, request NotifyRequest, now int64) (PendingRequest, error) {
-	return PendingRequest{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return PendingRequest{}, ErrSupervisorClosed
+	}
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return PendingRequest{}, ErrListenerNotFound
+	}
+	if request.ID == 0 || request.Syscall == "" || request.Observation.Size < 0 || now < 0 || request.Deadline < 0 {
+		return PendingRequest{}, ErrInvalidRequest
+	}
+	if _, ok := l.bindings[request.Target]; !ok {
+		return PendingRequest{}, ErrTargetNotFound
+	}
+	if _, ok := s.seen[request.ID]; ok {
+		return PendingRequest{}, ErrDuplicateRequest
+	}
+	if s.pending >= s.cfg.MaxPending {
+		return PendingRequest{}, ErrPendingLimit
+	}
+	deadline := request.Deadline
+	if deadline == 0 {
+		deadline = now + s.cfg.DefaultTimeout
+	}
+	e := &entry{
+		id:         request.ID,
+		target:     request.Target,
+		syscall:    request.Syscall,
+		obs:        request.Observation,
+		seq:        l.nextSeq,
+		receivedAt: now,
+		deadline:   deadline,
+		state:      StatePending,
+	}
+	l.nextSeq++
+	l.queue = append(l.queue, e)
+	l.pendingCount++
+	l.received++
+	s.pending++
+	s.received++
+	s.seen[request.ID] = struct{}{}
+	return e.pendingRequest(listenerID), nil
 }
 
 // Adjudicate resolves one pending notification. The verdict must be allow,
@@ -282,7 +592,63 @@ func (s *SeccompNotifySupervisor) Receive(listenerID string, request NotifyReque
 // attempts report ErrRequestNotFound. Resolution order need not match receive
 // order, but responses are emitted in receive order later.
 func (s *SeccompNotifySupervisor) Adjudicate(listenerID string, notificationID uint64, verdict Verdict, observed Observation) (Decision, error) {
-	return Decision{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Decision{}, ErrSupervisorClosed
+	}
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return Decision{}, ErrListenerNotFound
+	}
+	if !validVerdict(verdict) {
+		return Decision{}, ErrInvalidVerdict
+	}
+	var target *entry
+	for _, e := range l.queue {
+		if e.id == notificationID {
+			target = e
+			break
+		}
+	}
+	if target == nil || target.state != StatePending {
+		return Decision{}, ErrRequestNotFound
+	}
+	if target.obs != observed {
+		target.state = StateFailedClosed
+		target.verdict = VerdictDeny
+		target.reason = ReasonObservationDrift
+		l.pendingCount--
+		s.pending--
+		s.driftRejects++
+		return Decision{
+			NotificationID: target.id,
+			ListenerID:     l.id,
+			Sequence:       target.seq,
+			Verdict:        VerdictDeny,
+			Reason:         ReasonObservationDrift,
+		}, ErrObservationDrift
+	}
+	switch verdict {
+	case VerdictAllow, VerdictContinue:
+		target.state = StateAllowed
+		target.reason = ReasonAllow
+		s.allowed++
+	case VerdictDeny:
+		target.state = StateDenied
+		target.reason = ReasonDeny
+		s.denied++
+	}
+	target.verdict = verdict
+	l.pendingCount--
+	s.pending--
+	return Decision{
+		NotificationID: target.id,
+		ListenerID:     l.id,
+		Sequence:       target.seq,
+		Verdict:        target.verdict,
+		Reason:         target.reason,
+	}, nil
 }
 
 // Tick fails every unresolved notification whose deadline is less than or
@@ -290,31 +656,96 @@ func (s *SeccompNotifySupervisor) Adjudicate(listenerID string, notificationID u
 // head of the receive order. Only responses that became emittable at the head
 // are returned.
 func (s *SeccompNotifySupervisor) Tick(listenerID string, now int64) ([]NotifyResponse, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrSupervisorClosed
+	}
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return nil, ErrListenerNotFound
+	}
+	for _, e := range l.queue {
+		if e.state == StatePending && e.deadline <= now {
+			e.state = StateTimedOut
+			e.verdict = VerdictDeny
+			e.reason = ReasonTimeout
+			l.pendingCount--
+			s.pending--
+			s.timedOut++
+		}
+	}
+	return s.emitReady(l), nil
 }
 
 // Flush emits resolved notifications from the head of the receive order and
 // stops at the first unresolved notification. Emitted responses carry the
 // per-listener sequence.
 func (s *SeccompNotifySupervisor) Flush(listenerID string) ([]NotifyResponse, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrSupervisorClosed
+	}
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return nil, ErrListenerNotFound
+	}
+	return s.emitReady(l), nil
 }
 
 // Pending reports unresolved notifications of one listener in receive order.
 // Notifications that are resolved but still waiting behind an earlier
 // unresolved entry are not included.
 func (s *SeccompNotifySupervisor) Pending(listenerID string) ([]PendingRequest, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return nil, ErrListenerNotFound
+	}
+	var out []PendingRequest
+	for _, e := range l.queue {
+		if e.state == StatePending {
+			out = append(out, e.pendingRequest(listenerID))
+		}
+	}
+	return out, nil
 }
 
 // PendingCount reports the number of unresolved notifications of one listener.
 func (s *SeccompNotifySupervisor) PendingCount(listenerID string) (int, error) {
-	return 0, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.listeners[listenerID]
+	if !ok {
+		return 0, ErrListenerNotFound
+	}
+	return l.pendingCount, nil
 }
 
 // Stats reports the global supervisor counters.
 func (s *SeccompNotifySupervisor) Stats() (SupervisorStats, error) {
-	return SupervisorStats{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stats := SupervisorStats{
+		Pending:       s.pending,
+		Received:      s.received,
+		Allowed:       s.allowed,
+		Denied:        s.denied,
+		TimedOut:      s.timedOut,
+		DriftRejects:  s.driftRejects,
+		ClosedPending: s.closedPending,
+		Responses:     s.responses,
+	}
+	for _, l := range s.listeners {
+		stats.Listeners++
+		if l.active {
+			stats.ActiveListeners++
+		}
+		stats.Targets += len(l.bindings)
+	}
+	return stats, nil
 }
 
 // Snapshot encodes the resolved config, listeners, target bindings, unresolved
@@ -323,7 +754,309 @@ func (s *SeccompNotifySupervisor) Stats() (SupervisorStats, error) {
 // encoding is deterministic: listeners by identifier, bindings by PID and TID,
 // pending notifications by sequence.
 func (s *SeccompNotifySupervisor) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	file := snapshotFile{
+		Magic:                  snapshotMagic,
+		Version:                snapshotVersion,
+		Config:                 s.cfg,
+		Closed:                 s.closed,
+		NextListenerGeneration: s.nextListenerGen,
+		Seen:                   make([]uint64, 0, len(s.seen)),
+		Received:               s.received,
+		Allowed:                s.allowed,
+		Denied:                 s.denied,
+		TimedOut:               s.timedOut,
+		DriftRejects:           s.driftRejects,
+		ClosedPending:          s.closedPending,
+		Responses:              s.responses,
+	}
+	ids := make([]string, 0, len(s.listeners))
+	for id := range s.listeners {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		l := s.listeners[id]
+		sl := snapshotListener{
+			ID:                    l.id,
+			FD:                    l.fd,
+			Generation:            l.generation,
+			Active:                l.active,
+			Received:              l.received,
+			Responses:             l.responses,
+			NextSequence:          l.nextSeq,
+			NextBindingGeneration: l.nextBindingGen,
+			Bindings:              make([]snapshotBinding, 0, len(l.bindings)),
+			Queue:                 make([]snapshotEntry, 0, len(l.queue)),
+		}
+		for target, generation := range l.bindings {
+			sl.Bindings = append(sl.Bindings, snapshotBinding{PID: target.PID, TID: target.TID, Generation: generation})
+		}
+		sort.Slice(sl.Bindings, func(i, j int) bool {
+			if sl.Bindings[i].PID != sl.Bindings[j].PID {
+				return sl.Bindings[i].PID < sl.Bindings[j].PID
+			}
+			return sl.Bindings[i].TID < sl.Bindings[j].TID
+		})
+		for _, e := range l.queue {
+			sl.Queue = append(sl.Queue, snapshotEntry{
+				NotificationID: e.id,
+				Sequence:       e.seq,
+				PID:            e.target.PID,
+				TID:            e.target.TID,
+				Syscall:        e.syscall,
+				Path:           e.obs.Path,
+				MemoryTag:      e.obs.MemoryTag,
+				Size:           e.obs.Size,
+				ReceivedAt:     e.receivedAt,
+				Deadline:       e.deadline,
+				State:          e.state,
+				Verdict:        e.verdict,
+				Reason:         e.reason,
+			})
+		}
+		file.Listeners = append(file.Listeners, sl)
+	}
+	if file.Listeners == nil {
+		file.Listeners = []snapshotListener{}
+	}
+	for id := range s.seen {
+		file.Seen = append(file.Seen, id)
+	}
+	sort.Slice(file.Seen, func(i, j int) bool { return file.Seen[i] < file.Seen[j] })
+	data, err := json.Marshal(file)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// Snapshot wire format constants and types.
+const (
+	snapshotMagic   = "seccomp-notify-supervisor-snapshot"
+	snapshotVersion = 1
+)
+
+type snapshotFile struct {
+	Magic                  string             `json:"magic"`
+	Version                int                `json:"version"`
+	Config                 SeccompConfig      `json:"config"`
+	Closed                 bool               `json:"closed"`
+	NextListenerGeneration uint64             `json:"next_listener_generation"`
+	Listeners              []snapshotListener `json:"listeners"`
+	Seen                   []uint64           `json:"seen"`
+	Received               uint64             `json:"received"`
+	Allowed                uint64             `json:"allowed"`
+	Denied                 uint64             `json:"denied"`
+	TimedOut               uint64             `json:"timed_out"`
+	DriftRejects           uint64             `json:"drift_rejects"`
+	ClosedPending          uint64             `json:"closed_pending"`
+	Responses              uint64             `json:"responses"`
+}
+
+type snapshotListener struct {
+	ID                    string            `json:"id"`
+	FD                    int               `json:"fd"`
+	Generation            uint64            `json:"generation"`
+	Active                bool              `json:"active"`
+	Received              uint64            `json:"received"`
+	Responses             uint64            `json:"responses"`
+	NextSequence          uint64            `json:"next_sequence"`
+	NextBindingGeneration uint64            `json:"next_binding_generation"`
+	Bindings              []snapshotBinding `json:"bindings"`
+	Queue                 []snapshotEntry   `json:"queue"`
+}
+
+type snapshotBinding struct {
+	PID        int    `json:"pid"`
+	TID        int    `json:"tid"`
+	Generation uint64 `json:"generation"`
+}
+
+type snapshotEntry struct {
+	NotificationID uint64       `json:"notification_id"`
+	Sequence       uint64       `json:"sequence"`
+	PID            int          `json:"pid"`
+	TID            int          `json:"tid"`
+	Syscall        string       `json:"syscall"`
+	Path           string       `json:"path"`
+	MemoryTag      string       `json:"memory_tag"`
+	Size           int          `json:"size"`
+	ReceivedAt     int64        `json:"received_at"`
+	Deadline       int64        `json:"deadline"`
+	State          RequestState `json:"state"`
+	Verdict        Verdict      `json:"verdict"`
+	Reason         string       `json:"reason"`
+}
+
+// supervisorState is a fully validated replacement state built from a
+// snapshot before it is swapped in atomically.
+type supervisorState struct {
+	cfg             SeccompConfig
+	closed          bool
+	listeners       map[string]*listener
+	fdToID          map[int]string
+	targetOwner     map[TargetRef]string
+	seen            map[uint64]struct{}
+	nextListenerGen uint64
+	pending         int
+	received        uint64
+	allowed         uint64
+	denied          uint64
+	timedOut        uint64
+	driftRejects    uint64
+	closedPending   uint64
+	responses       uint64
+}
+
+func buildStateFromSnapshot(file *snapshotFile) (*supervisorState, error) {
+	if file.Magic != snapshotMagic || file.Version != snapshotVersion {
+		return nil, ErrBadSnapshot
+	}
+	cfg := file.Config
+	if cfg.MaxListeners <= 0 || cfg.MaxTargets <= 0 || cfg.MaxPending <= 0 || cfg.DefaultTimeout <= 0 {
+		return nil, ErrBadSnapshot
+	}
+	if file.NextListenerGeneration < 1 {
+		return nil, ErrBadSnapshot
+	}
+	if len(file.Listeners) > cfg.MaxListeners {
+		return nil, ErrBadSnapshot
+	}
+	state := &supervisorState{
+		cfg:             cfg,
+		closed:          file.Closed,
+		listeners:       make(map[string]*listener),
+		fdToID:          make(map[int]string),
+		targetOwner:     make(map[TargetRef]string),
+		seen:            make(map[uint64]struct{}),
+		nextListenerGen: file.NextListenerGeneration,
+		received:        file.Received,
+		allowed:         file.Allowed,
+		denied:          file.Denied,
+		timedOut:        file.TimedOut,
+		driftRejects:    file.DriftRejects,
+		closedPending:   file.ClosedPending,
+		responses:       file.Responses,
+	}
+	queuedIDs := make(map[uint64]struct{})
+	listenerGenerations := make(map[uint64]struct{})
+	for i := range file.Listeners {
+		sl := &file.Listeners[i]
+		if sl.ID == "" || sl.FD <= 0 || sl.Generation < 1 || sl.Generation >= file.NextListenerGeneration {
+			return nil, ErrBadSnapshot
+		}
+		if _, dup := state.listeners[sl.ID]; dup {
+			return nil, ErrBadSnapshot
+		}
+		if _, dup := state.fdToID[sl.FD]; dup {
+			return nil, ErrBadSnapshot
+		}
+		if _, dup := listenerGenerations[sl.Generation]; dup {
+			return nil, ErrBadSnapshot
+		}
+		listenerGenerations[sl.Generation] = struct{}{}
+		if sl.Active == file.Closed {
+			return nil, ErrBadSnapshot
+		}
+		if sl.NextSequence < 1 || sl.NextBindingGeneration < 1 {
+			return nil, ErrBadSnapshot
+		}
+		if len(sl.Bindings) > cfg.MaxTargets {
+			return nil, ErrBadSnapshot
+		}
+		l := &listener{
+			id:             sl.ID,
+			fd:             sl.FD,
+			generation:     sl.Generation,
+			active:         sl.Active,
+			bindings:       make(map[TargetRef]uint64),
+			nextBindingGen: sl.NextBindingGeneration,
+			nextSeq:        sl.NextSequence,
+			received:       sl.Received,
+			responses:      sl.Responses,
+		}
+		bindingGenerations := make(map[uint64]struct{})
+		for _, b := range sl.Bindings {
+			if b.PID <= 0 || b.TID <= 0 || b.Generation < 1 || b.Generation >= sl.NextBindingGeneration {
+				return nil, ErrBadSnapshot
+			}
+			target := TargetRef{PID: b.PID, TID: b.TID}
+			if _, dup := l.bindings[target]; dup {
+				return nil, ErrBadSnapshot
+			}
+			if _, dup := state.targetOwner[target]; dup {
+				return nil, ErrBadSnapshot
+			}
+			if _, dup := bindingGenerations[b.Generation]; dup {
+				return nil, ErrBadSnapshot
+			}
+			bindingGenerations[b.Generation] = struct{}{}
+			l.bindings[target] = b.Generation
+			state.targetOwner[target] = sl.ID
+		}
+		prevSeq := uint64(0)
+		for _, se := range sl.Queue {
+			if se.NotificationID == 0 || se.Sequence < 1 || se.Sequence <= prevSeq || se.Sequence >= sl.NextSequence {
+				return nil, ErrBadSnapshot
+			}
+			prevSeq = se.Sequence
+			if _, dup := queuedIDs[se.NotificationID]; dup {
+				return nil, ErrBadSnapshot
+			}
+			queuedIDs[se.NotificationID] = struct{}{}
+			if se.Syscall == "" || se.Size < 0 || se.ReceivedAt < 0 || se.Deadline < 0 {
+				return nil, ErrBadSnapshot
+			}
+			switch se.State {
+			case StatePending:
+				if se.Verdict != "" || se.Reason != "" {
+					return nil, ErrBadSnapshot
+				}
+				l.pendingCount++
+				state.pending++
+			case StateAllowed, StateDenied, StateTimedOut, StateFailedClosed:
+				if !validVerdict(se.Verdict) || se.Reason == "" {
+					return nil, ErrBadSnapshot
+				}
+			default:
+				return nil, ErrBadSnapshot
+			}
+			l.queue = append(l.queue, &entry{
+				id:         se.NotificationID,
+				target:     TargetRef{PID: se.PID, TID: se.TID},
+				syscall:    se.Syscall,
+				obs:        Observation{Path: se.Path, MemoryTag: se.MemoryTag, Size: se.Size},
+				seq:        se.Sequence,
+				receivedAt: se.ReceivedAt,
+				deadline:   se.Deadline,
+				state:      se.State,
+				verdict:    se.Verdict,
+				reason:     se.Reason,
+			})
+		}
+		if state.pending > cfg.MaxPending {
+			return nil, ErrBadSnapshot
+		}
+		state.listeners[sl.ID] = l
+		state.fdToID[sl.FD] = sl.ID
+	}
+	for _, id := range file.Seen {
+		if id == 0 {
+			return nil, ErrBadSnapshot
+		}
+		if _, dup := state.seen[id]; dup {
+			return nil, ErrBadSnapshot
+		}
+		state.seen[id] = struct{}{}
+	}
+	for id := range queuedIDs {
+		if _, ok := state.seen[id]; !ok {
+			return nil, ErrBadSnapshot
+		}
+	}
+	return state, nil
 }
 
 // Restore replaces all supervisor state from a snapshot after validating its
@@ -332,7 +1065,35 @@ func (s *SeccompNotifySupervisor) Snapshot() ([]byte, error) {
 // rejects Restore with ErrSupervisorClosed; restoring a snapshot taken after
 // shutdown produces a shut-down supervisor.
 func (s *SeccompNotifySupervisor) Restore(data []byte) error {
-	return errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrSupervisorClosed
+	}
+	var file snapshotFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		return ErrBadSnapshot
+	}
+	state, err := buildStateFromSnapshot(&file)
+	if err != nil {
+		return err
+	}
+	s.cfg = state.cfg
+	s.closed = state.closed
+	s.listeners = state.listeners
+	s.fdToID = state.fdToID
+	s.targetOwner = state.targetOwner
+	s.seen = state.seen
+	s.nextListenerGen = state.nextListenerGen
+	s.pending = state.pending
+	s.received = state.received
+	s.allowed = state.allowed
+	s.denied = state.denied
+	s.timedOut = state.timedOut
+	s.driftRejects = state.driftRejects
+	s.closedPending = state.closedPending
+	s.responses = state.responses
+	return nil
 }
 
 // Shutdown fails every unresolved notification closed as a deny with
@@ -341,5 +1102,28 @@ func (s *SeccompNotifySupervisor) Restore(data []byte) error {
 // by listener registration order and then by sequence. Further mutating calls
 // report ErrSupervisorClosed; queries and Snapshot remain available.
 func (s *SeccompNotifySupervisor) Shutdown() ([]NotifyResponse, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrSupervisorClosed
+	}
+	ordered := make([]*listener, 0, len(s.listeners))
+	for _, l := range s.listeners {
+		ordered = append(ordered, l)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].generation < ordered[j].generation })
+	var out []NotifyResponse
+	for _, l := range ordered {
+		for _, e := range l.queue {
+			if e.state == StatePending {
+				s.failClosedLocked(l, e, ReasonSupervisorExit)
+			}
+		}
+		out = append(out, s.emitReady(l)...)
+		l.active = false
+		l.bindings = make(map[TargetRef]uint64)
+	}
+	s.targetOwner = make(map[TargetRef]string)
+	s.closed = true
+	return out, nil
 }
