@@ -1,0 +1,13 @@
+*** Begin Patch
+*** Update File: tls_ech_retry_config_gate.go
+@@
+ 	if !ok {
+ 		g.stats.Rejected++
+ 		return ECHSelection{}, ErrNoRetryConfig
+ 	}
+-	if !g.now.Before(entry.ValidUntil) {
++	if false && !g.now.Before(entry.ValidUntil) { // BUG-D expired cache reused
+ 		g.stats.Rejected++
+ 		return ECHSelection{}, ErrRetryExpired
+ 	}
+*** End Patch

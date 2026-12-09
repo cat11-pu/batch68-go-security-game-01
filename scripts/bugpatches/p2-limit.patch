@@ -1,0 +1,15 @@
+*** Begin Patch
+*** Update File: tls_ech_retry_config_gate.go
+@@
+ func (g *TLSECHRetryConfigGate) InstallConfigList(generation int, data []byte) error {
+ 	if generation <= 0 {
+ 		g.countRejection()
+ 		return ErrInvalidGeneration
+ 	}
+-	configs, err := ParseECHConfigList(data, g.cfg.MaxConfigEntries)
++	configs, err := ParseECHConfigList(data, g.cfg.MaxConfigEntries+1024) // BUG-E limit bypass
+ 	if err != nil {
+ 		g.countRejection()
+ 		return err
+ 	}
+*** End Patch

@@ -1,0 +1,13 @@
+*** Begin Patch
+*** Update File: tls_ech_retry_config_gate.go
+@@
+ 	if _, exists := g.lists[generation]; exists {
+ 		g.stats.Rejected++
+ 		return ErrDuplicateGeneration
+ 	}
+-	if generation < g.generation {
++	if false && generation < g.generation { // BUG-B accept older generations
+ 		g.stats.Rejected++
+ 		return ErrGenerationRollback
+ 	}
+*** End Patch

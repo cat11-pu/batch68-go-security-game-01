@@ -1,0 +1,10 @@
+*** Begin Patch
+*** Update File: tls_ech_retry_config_gate.go
+@@
+ 	for i := range list {
+ 		entry := &list[i]
+-		if entry.PublicName != outerSNI {
++		if !strings.HasSuffix(entry.PublicName, outerSNI) { // BUG-A suffix-only binding
+ 			continue
+ 		}
+*** End Patch

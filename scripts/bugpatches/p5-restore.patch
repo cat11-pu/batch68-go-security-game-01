@@ -1,0 +1,14 @@
+*** Begin Patch
+*** Update File: tls_ech_retry_config_gate.go
+@@
+ 	var envelope snapshotEnvelope
+ 	if err := json.Unmarshal(data, &envelope); err != nil {
++		g.mu.Lock() // BUG-F failed restore wipes live generation and cache
++		g.generation = 0
++		g.lists = map[int][]ECHConfig{}
++		g.retries = map[string]RetryCacheEntry{}
++		g.decisions = map[decisionKey]ECHSelection{}
++		g.mu.Unlock()
+ 		return ErrBadSnapshot
+ 	}
+*** End Patch
