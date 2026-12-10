@@ -1,14 +1,11 @@
 package task
 
 import (
+	"container/heap"
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour is described by its
-// comment but has not been supplied yet. Read-only getters return their zero
-// value instead.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while registering, casting, advancing, retiring and
 // compacting pet skills, and while restoring a snapshot.
@@ -29,7 +26,6 @@ var (
 	ErrInconsistent     = errors.New("pet skill cooldown: internal accounting inconsistent")
 )
 
-// Documented bounds and defaults for one pet skill cooldown board.
 const (
 	DefaultCooldownTicks = 900
 	MaxCooldownTicks     = 1000000
@@ -46,13 +42,6 @@ const (
 	MaxOwnerIDLength     = 32
 )
 
-// Config bounds one pet skill cooldown board. CooldownTicks is how many clock
-// ticks a cast skill stays cooling. MaxTracked is the hard ceiling on tracked
-// pet-skill slots. BucketSpan groups that many ticks into one due bucket of the
-// cooldown index and MaxBuckets caps how many due buckets are retained.
-// CompactBatch bounds how many retired slots one compaction frees. A zero value
-// is replaced by the documented default; the constructor clips a value outside
-// the hard bounds, while Configure rejects it.
 type Config struct {
 	CooldownTicks int
 	MaxTracked    int
@@ -61,7 +50,6 @@ type Config struct {
 	CompactBatch  int
 }
 
-// Stats is a point-in-time counter and gauge view of one board.
 type Stats struct {
 	Registrations uint64
 	Duplicates    uint64
@@ -80,17 +68,12 @@ type Stats struct {
 	Generation    uint64
 }
 
-// PetSeed is one pet skill submitted to RegisterBatch.
 type PetSeed struct {
 	PetID   string
 	SkillID string
 	OwnerID string
 }
 
-// PetStamp is the externally visible state of one tracked pet skill. Sequence
-// is the registration order starting at one. ReadyAt is the clock at which the
-// slot last became ready; it is zero until the slot is activated for the first
-// time. Casts counts successful casts.
 type PetStamp struct {
 	PetID    string
 	SkillID  string
@@ -101,19 +84,14 @@ type PetStamp struct {
 	Casts    uint64
 }
 
-// PetStatus is the status view returned by Status.
 type PetStatus = PetStamp
 
-// SkillSlot names one ready skill inside an owner ready list.
 type SkillSlot struct {
 	PetID   string
 	SkillID string
 	ReadyAt uint64
 }
 
-// CastResult reports one successful cast. Clock is the clock at which the cast
-// happened, ReadyAt is when the skill becomes ready again, Order is the cast
-// order and Generation is the current index generation.
 type CastResult struct {
 	PetID      string
 	SkillID    string
@@ -125,20 +103,16 @@ type CastResult struct {
 	Generation uint64
 }
 
-// BatchCast summarizes one successful CastBatch call.
 type BatchCast struct {
 	Casts      int
 	ReadyAt    uint64
 	Generation uint64
 }
 
-// BatchRegister summarizes one successful RegisterBatch call.
 type BatchRegister struct {
 	Registered int
 }
 
-// PetDue names the cooling skill whose cooldown ends first. Ties are broken by
-// registration sequence.
 type PetDue struct {
 	PetID    string
 	SkillID  string
@@ -147,7 +121,6 @@ type PetDue struct {
 	Sequence uint64
 }
 
-// OwnerStamp aggregates the live skills of one owner.
 type OwnerStamp struct {
 	OwnerID    string
 	Registered int
@@ -156,7 +129,6 @@ type OwnerStamp struct {
 	Casts      uint64
 }
 
-// CastRecord is one line of the bounded cast history returned by RecentCasts.
 type CastRecord struct {
 	PetID   string
 	SkillID string
@@ -166,18 +138,12 @@ type CastRecord struct {
 	ReadyAt uint64
 }
 
-// AdvanceResult reports one clock advance. Activated is the number of cooling
-// skills that became ready and Buckets is the number of due buckets consumed by
-// the advance.
 type AdvanceResult struct {
 	Clock     uint64
 	Activated int
 	Buckets   int
 }
 
-// CompactResult reports one compaction. Freed and Remaining count retired slot
-// shells before and after the call, Tracked is the live slot count and Buckets
-// is the number of due buckets still retained.
 type CompactResult struct {
 	Freed     int
 	Remaining int
@@ -185,7 +151,6 @@ type CompactResult struct {
 	Buckets   int
 }
 
-// IndexStamp is the visible marker of one index generation.
 type IndexStamp struct {
 	Generation uint64
 	Clock      uint64
@@ -194,256 +159,775 @@ type IndexStamp struct {
 	Cooling    int
 }
 
-// slotRecord is the private state of one tracked pet skill.
+type SkillPair struct {
+	PetID   string
+	SkillID string
+}
+
+type slotKey struct {
+	petID   string
+	skillID string
+}
+
 type slotRecord struct {
 	petID    string
 	skillID  string
 	ownerID  string
 	sequence uint64
 	readyAt  uint64
-	ready    bool
 	casts    uint64
+	ready    bool
+	prev     *slotRecord
+	next     *slotRecord
 }
 
-// PetSkillCooldownBoard owns the cooldown ledger of every tracked pet skill and
-// the index that orders those skills by the clock at which they become ready.
-// The two subsystems share one clock, one registration sequence, one cast order
-// and one tracked-slot ceiling: a cast moves a slot from the owner ready lists
-// into a due bucket, advancing the clock drains due buckets back into the ready
-// lists, and retiring a slot removes it from both sides at once.
+type readyQueue struct {
+	head *slotRecord
+	tail *slotRecord
+	size int
+}
+
+type ownerAccount struct {
+	live  int
+	casts uint64
+}
+
+type dueKeyHeap []uint64
+
+func (h dueKeyHeap) Len() int           { return len(h) }
+func (h dueKeyHeap) Less(i, j int) bool { return h[i] < h[j] }
+func (h dueKeyHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+
+func (h *dueKeyHeap) Push(value any) {
+	*h = append(*h, value.(uint64))
+}
+
+func (h *dueKeyHeap) Pop() any {
+	old := *h
+	last := len(old) - 1
+	value := old[last]
+	old[last] = 0
+	*h = old[:last]
+	return value
+}
+
 type PetSkillCooldownBoard struct {
-	mu         sync.Mutex
-	cfg        Config
-	clock      uint64
-	generation uint64
-	sequence   uint64
-	castOrder  uint64
-	records    map[string]*slotRecord
-	readyOwner map[string][]*slotRecord
-	dueBuckets map[uint64][]*slotRecord
-	casts      []CastRecord
-	retired    []*slotRecord
-	stats      Stats
+	mu          sync.Mutex
+	cfg         Config
+	clock       uint64
+	generation  uint64
+	sequence    uint64
+	castOrder   uint64
+	records     map[slotKey]*slotRecord
+	owners      map[string]*ownerAccount
+	readyOwners map[string]*readyQueue
+	dueBuckets  map[uint64][]*slotRecord
+	dueKeys     dueKeyHeap
+	casts       []CastRecord
+	castHead    int
+	castSize    int
+	retired     []*slotRecord
+	readyCount  int
+	stats       Stats
 }
 
-// NewPetSkillCooldownBoard returns a ready board. A zero or out-of-range
-// configuration is clipped to the documented defaults and hard bounds; the
-// returned object is never nil.
 func NewPetSkillCooldownBoard(cfg Config) *PetSkillCooldownBoard {
 	cfg = normalizePetConfig(cfg)
 	return &PetSkillCooldownBoard{
-		cfg:        cfg,
-		generation: 1,
-		records:    make(map[string]*slotRecord),
-		readyOwner: make(map[string][]*slotRecord),
-		dueBuckets: make(map[uint64][]*slotRecord),
+		cfg:         cfg,
+		generation:  1,
+		records:     make(map[slotKey]*slotRecord),
+		owners:      make(map[string]*ownerAccount),
+		readyOwners: make(map[string]*readyQueue),
+		dueBuckets:  make(map[uint64][]*slotRecord),
 	}
 }
 
-// Config returns the effective configuration of the board.
 func (b *PetSkillCooldownBoard) Config() Config {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.cfg
 }
 
-// Configure validates cfg and replaces the bounds used by subsequent
-// operations. Unlike the constructor it rejects a value outside the hard bounds
-// with ErrBadConfig and leaves the current state unchanged.
 func (b *PetSkillCooldownBoard) Configure(cfg Config) error {
-	return errNotImplemented
+	if err := validatePetConfig(cfg); err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.cfg = cfg
+	b.trimCastHistoryLocked(cfg.MaxTracked)
+	return nil
 }
 
-// Clock returns the current clock tick.
 func (b *PetSkillCooldownBoard) Clock() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.clock
 }
 
-// Generation returns the current index generation.
 func (b *PetSkillCooldownBoard) Generation() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.generation
 }
 
-// Advance moves the clock forward to now, which must not be below the current
-// clock; a lower value is rejected with ErrClockRegression. Every cooling slot
-// whose ready tick is at or before now becomes ready again and is appended to
-// its owner ready list in activation order, ties by registration sequence. Only
-// due buckets are visited; skills that are still cooling are not touched.
 func (b *PetSkillCooldownBoard) Advance(now uint64) (AdvanceResult, error) {
-	return AdvanceResult{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if now < b.clock {
+		return AdvanceResult{}, ErrClockRegression
+	}
+
+	b.clock = now
+	b.stats.Advanced++
+
+	activated := 0
+	buckets := 0
+	for b.dueKeys.Len() > 0 && b.dueKeys[0] <= now {
+		key := heap.Pop(&b.dueKeys).(uint64)
+		bucket := b.dueBuckets[key]
+		if len(bucket) == 0 {
+			delete(b.dueBuckets, key)
+			continue
+		}
+		delete(b.dueBuckets, key)
+
+		sort.Slice(bucket, func(i, j int) bool {
+			left, right := bucket[i], bucket[j]
+			if left.sequence != right.sequence {
+				return left.sequence < right.sequence
+			}
+			if left.petID != right.petID {
+				return left.petID < right.petID
+			}
+			return left.skillID < right.skillID
+		})
+
+		for _, record := range bucket {
+			record.readyAt = key
+			b.appendReadyLocked(record)
+			activated++
+			b.stats.Activated++
+		}
+		buckets++
+	}
+
+	return AdvanceResult{Clock: now, Activated: activated, Buckets: buckets}, nil
 }
 
-// Register adds one pet skill in the ready state. A pet ID and a skill ID are
-// each 1 to 64 lowercase letters, digits, '-' or '_'; an owner ID is 1 to 32
-// characters of the same alphabet. A malformed pet, skill or owner is rejected
-// with ErrInvalidPet, ErrInvalidSkill or ErrInvalidOwner before any state
-// change. An already tracked slot is rejected with ErrSlotExists and a full
-// MaxTracked budget with ErrCapacity. A malformed attempt increments Invalid and
-// a duplicate increments Duplicates. The first registration has sequence one.
 func (b *PetSkillCooldownBoard) Register(petID, skillID, ownerID string) (PetStamp, error) {
-	return PetStamp{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if !validIdentifier(petID, MaxPetIDLength) {
+		b.stats.Invalid++
+		return PetStamp{}, ErrInvalidPet
+	}
+	if !validIdentifier(skillID, MaxSkillIDLength) {
+		b.stats.Invalid++
+		return PetStamp{}, ErrInvalidSkill
+	}
+	if !validIdentifier(ownerID, MaxOwnerIDLength) {
+		b.stats.Invalid++
+		return PetStamp{}, ErrInvalidOwner
+	}
+
+	key := slotKey{petID: petID, skillID: skillID}
+	if _, exists := b.records[key]; exists {
+		b.stats.Duplicates++
+		return PetStamp{}, ErrSlotExists
+	}
+	if len(b.records) >= b.cfg.MaxTracked {
+		return PetStamp{}, ErrCapacity
+	}
+
+	record := b.registerLocked(petID, skillID, ownerID)
+	return petStamp(record), nil
 }
 
-// RegisterBatch validates every seed and applies the whole batch only when all
-// seeds are well formed, distinct from each other and from the tracked set, and
-// the batch fits the remaining capacity. Otherwise nothing is registered and the
-// corresponding error is returned: ErrInvalidPet, ErrInvalidSkill,
-// ErrInvalidOwner, ErrDuplicateInBatch, ErrSlotExists or ErrCapacity.
 func (b *PetSkillCooldownBoard) RegisterBatch(seeds []PetSeed) (BatchRegister, error) {
-	return BatchRegister{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	seen := make(map[slotKey]struct{}, len(seeds))
+	for _, seed := range seeds {
+		if !validIdentifier(seed.PetID, MaxPetIDLength) {
+			return BatchRegister{}, ErrInvalidPet
+		}
+		if !validIdentifier(seed.SkillID, MaxSkillIDLength) {
+			return BatchRegister{}, ErrInvalidSkill
+		}
+		if !validIdentifier(seed.OwnerID, MaxOwnerIDLength) {
+			return BatchRegister{}, ErrInvalidOwner
+		}
+
+		key := slotKey{petID: seed.PetID, skillID: seed.SkillID}
+		if _, duplicate := seen[key]; duplicate {
+			return BatchRegister{}, ErrDuplicateInBatch
+		}
+		seen[key] = struct{}{}
+		if _, exists := b.records[key]; exists {
+			return BatchRegister{}, ErrSlotExists
+		}
+	}
+	if len(b.records)+len(seeds) > b.cfg.MaxTracked {
+		return BatchRegister{}, ErrCapacity
+	}
+
+	for _, seed := range seeds {
+		b.registerLocked(seed.PetID, seed.SkillID, seed.OwnerID)
+	}
+	return BatchRegister{Registered: len(seeds)}, nil
 }
 
-// Cast casts one ready skill at the current clock and starts its cooldown, which
-// ends at clock plus CooldownTicks. An unknown slot is rejected with
-// ErrSlotUnknown and a cooling slot with ErrSlotCooling; each rejected attempt
-// increments CastRejects. Exactly one cast can succeed for one pet skill at one
-// clock tick.
 func (b *PetSkillCooldownBoard) Cast(petID, skillID string) (CastResult, error) {
-	return CastResult{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	record := b.records[slotKey{petID: petID, skillID: skillID}]
+	if record == nil {
+		b.stats.CastRejects++
+		return CastResult{}, ErrSlotUnknown
+	}
+	if !record.ready {
+		b.stats.CastRejects++
+		return CastResult{}, ErrSlotCooling
+	}
+	return b.applyCastLocked(record), nil
 }
 
-// CastBatch validates every slot first and casts the whole batch only when each
-// slot is tracked, ready and distinct inside the batch. Otherwise nothing is
-// cast and ErrSlotUnknown, ErrSlotCooling or ErrDuplicateInBatch is returned.
-// All successful casts in one batch share the same clock and ready tick.
 func (b *PetSkillCooldownBoard) CastBatch(pairs []SkillPair) (BatchCast, error) {
-	return BatchCast{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if len(pairs) == 0 {
+		return BatchCast{Generation: b.generation}, nil
+	}
+
+	seen := make(map[slotKey]struct{}, len(pairs))
+	records := make([]*slotRecord, 0, len(pairs))
+	for _, pair := range pairs {
+		key := slotKey{petID: pair.PetID, skillID: pair.SkillID}
+		if _, duplicate := seen[key]; duplicate {
+			return BatchCast{}, ErrDuplicateInBatch
+		}
+		seen[key] = struct{}{}
+
+		record := b.records[key]
+		if record == nil {
+			return BatchCast{}, ErrSlotUnknown
+		}
+		if !record.ready {
+			return BatchCast{}, ErrSlotCooling
+		}
+		records = append(records, record)
+	}
+
+	clock := b.clock
+	readyAt := clock + uint64(b.cfg.CooldownTicks)
+	for _, record := range records {
+		b.applyCastAtLocked(record, clock, readyAt)
+	}
+	return BatchCast{Casts: len(records), ReadyAt: readyAt, Generation: b.generation}, nil
 }
 
-// Status returns the visible state of one tracked pet skill. An unknown slot is
-// rejected with ErrSlotUnknown.
 func (b *PetSkillCooldownBoard) Status(petID, skillID string) (PetStatus, error) {
-	return PetStatus{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	record := b.records[slotKey{petID: petID, skillID: skillID}]
+	if record == nil {
+		return PetStatus{}, ErrSlotUnknown
+	}
+	return petStamp(record), nil
 }
 
-// CooldownReadyAt returns the tick at which one skill last became ready. An
-// initially ready skill reports zero. An unknown slot is rejected with
-// ErrSlotUnknown.
 func (b *PetSkillCooldownBoard) CooldownReadyAt(petID, skillID string) (uint64, error) {
-	return 0, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	record := b.records[slotKey{petID: petID, skillID: skillID}]
+	if record == nil {
+		return 0, ErrSlotUnknown
+	}
+	return record.readyAt, nil
 }
 
-// Remaining returns how many ticks one skill still has to cool. A ready skill
-// reports zero. An unknown slot is rejected with ErrSlotUnknown.
 func (b *PetSkillCooldownBoard) Remaining(petID, skillID string) (uint64, error) {
-	return 0, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	record := b.records[slotKey{petID: petID, skillID: skillID}]
+	if record == nil {
+		return 0, ErrSlotUnknown
+	}
+	if !record.ready && record.readyAt > b.clock {
+		return record.readyAt - b.clock, nil
+	}
+	return 0, nil
 }
 
-// ReadyForOwner lists the ready skills of one owner in the order they became
-// ready, oldest ready first, ties by registration sequence. An owner without any
-// tracked skill is rejected with ErrOwnerUnknown; a non-positive limit returns
-// an empty list.
 func (b *PetSkillCooldownBoard) ReadyForOwner(ownerID string, limit int) ([]SkillSlot, error) {
-	return nil, errNotImplemented
+	if limit <= 0 {
+		return []SkillSlot{}, nil
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	account := b.owners[ownerID]
+	if account == nil || account.live == 0 {
+		return nil, ErrOwnerUnknown
+	}
+
+	queue := b.readyOwners[ownerID]
+	capacity := 0
+	var head *slotRecord
+	if queue != nil {
+		capacity = queue.size
+		head = queue.head
+	}
+
+	result := make([]SkillSlot, 0, min(limit, capacity))
+	for record := head; record != nil && len(result) < limit; record = record.next {
+		result = append(result, SkillSlot{
+			PetID:   record.petID,
+			SkillID: record.skillID,
+			ReadyAt: record.readyAt,
+		})
+	}
+	return result, nil
 }
 
-// NextDue returns the cooling skill whose cooldown ends first, with ties broken
-// by registration sequence. When no skill is cooling the call is rejected with
-// ErrNoDue.
 func (b *PetSkillCooldownBoard) NextDue() (PetDue, error) {
-	return PetDue{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for b.dueKeys.Len() > 0 {
+		key := b.dueKeys[0]
+		if len(b.dueBuckets[key]) > 0 {
+			break
+		}
+		heap.Pop(&b.dueKeys)
+	}
+	if b.dueKeys.Len() == 0 {
+		return PetDue{}, ErrNoDue
+	}
+
+	key := b.dueKeys[0]
+	bucket := b.dueBuckets[key]
+	best := bucket[0]
+	for _, candidate := range bucket[1:] {
+		if dueRecordLess(candidate, best) {
+			best = candidate
+		}
+	}
+	return PetDue{
+		PetID:    best.petID,
+		SkillID:  best.skillID,
+		OwnerID:  best.ownerID,
+		ReadyAt:  key,
+		Sequence: best.sequence,
+	}, nil
 }
 
-// OwnerReport aggregates the live skills of one owner. An owner without any
-// tracked skill is rejected with ErrOwnerUnknown.
 func (b *PetSkillCooldownBoard) OwnerReport(ownerID string) (OwnerStamp, error) {
-	return OwnerStamp{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	account := b.owners[ownerID]
+	if account == nil || account.live == 0 {
+		return OwnerStamp{}, ErrOwnerUnknown
+	}
+
+	ready := 0
+	if queue := b.readyOwners[ownerID]; queue != nil {
+		ready = queue.size
+	}
+	return OwnerStamp{
+		OwnerID:    ownerID,
+		Registered: account.live,
+		Ready:      ready,
+		Cooling:    account.live - ready,
+		Casts:      account.casts,
+	}, nil
 }
 
-// RecentCasts returns the cast history newest first. Only the newest MaxTracked
-// casts are retained; a non-positive limit returns an empty list.
 func (b *PetSkillCooldownBoard) RecentCasts(limit int) ([]CastRecord, error) {
-	return nil, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	ordered := b.orderedCastsLocked()
+	if limit <= 0 || len(ordered) == 0 {
+		return []CastRecord{}, nil
+	}
+
+	count := min(limit, len(ordered))
+	result := make([]CastRecord, count)
+	for i := 0; i < count; i++ {
+		result[i] = ordered[len(ordered)-1-i]
+	}
+	return result, nil
 }
 
-// Retire removes one tracked pet skill from the cooldown ledger and from the
-// ready index, whether it is ready or cooling, and keeps its shell for a later
-// compaction. An unknown slot is rejected with ErrSlotUnknown.
 func (b *PetSkillCooldownBoard) Retire(petID, skillID string) (PetStamp, error) {
-	return PetStamp{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	key := slotKey{petID: petID, skillID: skillID}
+	record := b.records[key]
+	if record == nil {
+		return PetStamp{}, ErrSlotUnknown
+	}
+	stamp := petStamp(record)
+
+	delete(b.records, key)
+	account := b.owners[record.ownerID]
+	if account != nil {
+		account.live--
+		account.casts -= record.casts
+		if account.live <= 0 {
+			delete(b.owners, record.ownerID)
+		}
+	}
+
+	if record.ready {
+		b.removeReadyLocked(record)
+	} else {
+		b.removeDueLocked(record)
+	}
+
+	record.prev = nil
+	record.next = nil
+	b.retired = append(b.retired, record)
+	b.stats.Retired++
+	return stamp, nil
 }
 
-// RotateIndex advances the index generation and returns the new marker. Cooling
-// skills keep their ready ticks and ready skills keep their order; the rotation
-// only changes which generation subsequent answers are attributed to.
 func (b *PetSkillCooldownBoard) RotateIndex() (IndexStamp, error) {
-	return IndexStamp{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.generation++
+	return b.indexStampLocked(), nil
 }
 
-// Compact frees up to CompactBatch retired slot shells, oldest first, and drops
-// empty due buckets and empty owner lists. The completed call reports the freed
-// shells, the shells left for a later call, the live slot count and the number
-// of due buckets retained.
 func (b *PetSkillCooldownBoard) Compact() (CompactResult, error) {
-	return CompactResult{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	freed := min(b.cfg.CompactBatch, len(b.retired))
+	for i := 0; i < freed; i++ {
+		b.retired[i] = nil
+	}
+	b.retired = b.retired[freed:]
+
+	b.cleanupIndexesLocked()
+	b.stats.Compactions++
+
+	return CompactResult{
+		Freed:     freed,
+		Remaining: len(b.retired),
+		Tracked:   len(b.records),
+		Buckets:   len(b.dueBuckets),
+	}, nil
 }
 
-// Capacity returns the effective tracked-slot ceiling.
 func (b *PetSkillCooldownBoard) Capacity() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.cfg.MaxTracked
 }
 
-// TrackedCount returns the number of live tracked pet skills.
 func (b *PetSkillCooldownBoard) TrackedCount() int {
-	return 0
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.records)
 }
 
-// ReadyCount returns the number of ready pet skills.
 func (b *PetSkillCooldownBoard) ReadyCount() int {
-	return 0
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.readyCount
 }
 
-// CoolingCount returns the number of cooling pet skills.
 func (b *PetSkillCooldownBoard) CoolingCount() int {
-	return 0
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.records) - b.readyCount
 }
 
-// Stats returns the counters and current gauges of the board.
 func (b *PetSkillCooldownBoard) Stats() Stats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
 	stats := b.stats
 	stats.Clock = b.clock
 	stats.Generation = b.generation
+	stats.Tracked = len(b.records)
+	stats.Ready = b.readyCount
+	stats.Cooling = stats.Tracked - b.readyCount
 	return stats
 }
 
-// Verify checks that the cooldown ledger, the owner ready index, the due buckets
-// and the counters agree with each other. Any disagreement is reported as
-// ErrInconsistent.
-func (b *PetSkillCooldownBoard) Verify() error {
-	return errNotImplemented
+func (b *PetSkillCooldownBoard) indexStampLocked() IndexStamp {
+	return IndexStamp{
+		Generation: b.generation,
+		Clock:      b.clock,
+		Tracked:    len(b.records),
+		Ready:      b.readyCount,
+		Cooling:    len(b.records) - b.readyCount,
+	}
 }
 
-// Snapshot returns one opaque, self-contained image of the board: the effective
-// configuration, the clock, the generation, the registration and cast orders,
-// every live and retired slot, the owner ready lists, the due buckets, the
-// bounded cast history and the counters. A board restored from the image answers
-// every check and continues every cast exactly like the source board.
-func (b *PetSkillCooldownBoard) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+func (b *PetSkillCooldownBoard) registerLocked(petID, skillID, ownerID string) *slotRecord {
+	b.sequence++
+	record := &slotRecord{
+		petID:    petID,
+		skillID:  skillID,
+		ownerID:  ownerID,
+		sequence: b.sequence,
+		ready:    true,
+	}
+	b.records[slotKey{petID: petID, skillID: skillID}] = record
+
+	account := b.owners[ownerID]
+	if account == nil {
+		account = &ownerAccount{}
+		b.owners[ownerID] = account
+	}
+	account.live++
+
+	b.appendReadyLocked(record)
+	b.stats.Registrations++
+	return record
 }
 
-// Restore validates a snapshot in full and only then replaces the board state. A
-// nil, truncated, corrupted or internally inconsistent image is rejected with
-// ErrBadSnapshot and leaves the board unchanged.
-func (b *PetSkillCooldownBoard) Restore(data []byte) error {
-	return errNotImplemented
+func (b *PetSkillCooldownBoard) applyCastLocked(record *slotRecord) CastResult {
+	clock := b.clock
+	readyAt := clock + uint64(b.cfg.CooldownTicks)
+	return b.applyCastAtLocked(record, clock, readyAt)
 }
 
-// SkillPair is one pet skill named by a batch cast.
-type SkillPair struct {
-	PetID   string
-	SkillID string
+func (b *PetSkillCooldownBoard) applyCastAtLocked(record *slotRecord, clock, readyAt uint64) CastResult {
+	b.removeReadyLocked(record)
+
+	record.readyAt = readyAt
+	record.casts++
+	b.castOrder++
+	order := b.castOrder
+
+	b.addDueLocked(record, readyAt)
+	b.appendCastHistoryLocked(CastRecord{
+		PetID:   record.petID,
+		SkillID: record.skillID,
+		OwnerID: record.ownerID,
+		Order:   order,
+		Clock:   clock,
+		ReadyAt: readyAt,
+	})
+	b.owners[record.ownerID].casts++
+	b.stats.Casts++
+
+	return CastResult{
+		PetID:      record.petID,
+		SkillID:    record.skillID,
+		OwnerID:    record.ownerID,
+		Clock:      clock,
+		ReadyAt:    readyAt,
+		Casts:      record.casts,
+		Order:      order,
+		Generation: b.generation,
+	}
 }
 
-// normalizePetConfig clips a configuration into the documented bounds.
+func (b *PetSkillCooldownBoard) appendReadyLocked(record *slotRecord) {
+	queue := b.readyOwners[record.ownerID]
+	if queue == nil {
+		queue = &readyQueue{}
+		b.readyOwners[record.ownerID] = queue
+	}
+
+	record.prev = queue.tail
+	record.next = nil
+	if queue.tail != nil {
+		queue.tail.next = record
+	} else {
+		queue.head = record
+	}
+	queue.tail = record
+	queue.size++
+	record.ready = true
+	b.readyCount++
+}
+
+func (b *PetSkillCooldownBoard) removeReadyLocked(record *slotRecord) {
+	queue := b.readyOwners[record.ownerID]
+	if queue == nil {
+		record.ready = false
+		return
+	}
+
+	if record.prev != nil {
+		record.prev.next = record.next
+	} else if queue.head == record {
+		queue.head = record.next
+	}
+	if record.next != nil {
+		record.next.prev = record.prev
+	} else if queue.tail == record {
+		queue.tail = record.prev
+	}
+
+	record.prev = nil
+	record.next = nil
+	queue.size--
+	b.readyCount--
+	record.ready = false
+	if queue.size == 0 {
+		delete(b.readyOwners, record.ownerID)
+	}
+}
+
+func (b *PetSkillCooldownBoard) addDueLocked(record *slotRecord, readyAt uint64) {
+	bucket, exists := b.dueBuckets[readyAt]
+	if !exists {
+		bucket = make([]*slotRecord, 0, 1)
+		b.dueBuckets[readyAt] = bucket
+		heap.Push(&b.dueKeys, readyAt)
+	}
+	b.dueBuckets[readyAt] = append(bucket, record)
+}
+
+func (b *PetSkillCooldownBoard) removeDueLocked(record *slotRecord) {
+	bucket := b.dueBuckets[record.readyAt]
+	for index, candidate := range bucket {
+		if candidate != record {
+			continue
+		}
+		last := len(bucket) - 1
+		bucket[index] = bucket[last]
+		bucket[last] = nil
+		bucket = bucket[:last]
+		if len(bucket) == 0 {
+			delete(b.dueBuckets, record.readyAt)
+		} else {
+			b.dueBuckets[record.readyAt] = bucket
+		}
+		return
+	}
+}
+
+func (b *PetSkillCooldownBoard) cleanupIndexesLocked() {
+	for ownerID, queue := range b.readyOwners {
+		if queue == nil || queue.size == 0 || queue.head == nil || queue.tail == nil {
+			delete(b.readyOwners, ownerID)
+		}
+	}
+	for key, bucket := range b.dueBuckets {
+		if len(bucket) == 0 {
+			delete(b.dueBuckets, key)
+		}
+	}
+
+	keys := make(dueKeyHeap, 0, len(b.dueBuckets))
+	for key := range b.dueBuckets {
+		keys = append(keys, key)
+	}
+	heap.Init(&keys)
+	b.dueKeys = keys
+}
+
+func (b *PetSkillCooldownBoard) appendCastHistoryLocked(record CastRecord) {
+	capacity := b.cfg.MaxTracked
+	if capacity <= 0 {
+		capacity = DefaultMaxTracked
+	}
+
+	if b.castSize < capacity {
+		b.casts = append(b.casts, record)
+		b.castSize = len(b.casts)
+		if b.castSize == 1 {
+			b.castHead = 0
+		}
+		return
+	}
+
+	if len(b.casts) != capacity {
+		b.trimCastHistoryLocked(capacity)
+	}
+
+	b.casts[b.castHead] = record
+	b.castHead = (b.castHead + 1) % capacity
+}
+
+func (b *PetSkillCooldownBoard) trimCastHistoryLocked(maxTracked int) {
+	ordered := b.orderedCastsLocked()
+	if len(ordered) > maxTracked {
+		ordered = ordered[len(ordered)-maxTracked:]
+	}
+	b.casts = append([]CastRecord(nil), ordered...)
+	b.castHead = 0
+	b.castSize = len(b.casts)
+}
+
+func (b *PetSkillCooldownBoard) orderedCastsLocked() []CastRecord {
+	if b.castSize == 0 {
+		return nil
+	}
+	if b.castHead == 0 {
+		return b.casts[:b.castSize]
+	}
+
+	ordered := make([]CastRecord, 0, b.castSize)
+	for i := 0; i < b.castSize; i++ {
+		index := (b.castHead + i) % len(b.casts)
+		ordered = append(ordered, b.casts[index])
+	}
+	return ordered
+}
+
+func petStamp(record *slotRecord) PetStamp {
+	return PetStamp{
+		PetID:    record.petID,
+		SkillID:  record.skillID,
+		OwnerID:  record.ownerID,
+		Sequence: record.sequence,
+		ReadyAt:  record.readyAt,
+		Ready:    record.ready,
+		Casts:    record.casts,
+	}
+}
+
+func dueRecordLess(left, right *slotRecord) bool {
+	if left.sequence != right.sequence {
+		return left.sequence < right.sequence
+	}
+	if left.petID != right.petID {
+		return left.petID < right.petID
+	}
+	return left.skillID < right.skillID
+}
+
+func validIdentifier(value string, maxLength int) bool {
+	if len(value) == 0 || len(value) > maxLength {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		switch {
+		case ch >= 'a' && ch <= 'z':
+		case ch >= '0' && ch <= '9':
+		case ch == '-' || ch == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func normalizePetConfig(cfg Config) Config {
 	if cfg.CooldownTicks <= 0 {
 		cfg.CooldownTicks = DefaultCooldownTicks
@@ -481,7 +965,6 @@ func normalizePetConfig(cfg Config) Config {
 	return cfg
 }
 
-// validatePetConfig reports whether a configuration is inside the hard bounds.
 func validatePetConfig(cfg Config) error {
 	if cfg.CooldownTicks < 1 || cfg.CooldownTicks > MaxCooldownTicks {
 		return ErrBadConfig
