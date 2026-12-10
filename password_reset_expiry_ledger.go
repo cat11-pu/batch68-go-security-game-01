@@ -1,14 +1,16 @@
 package task
 
 import (
+	"container/heap"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
 	"sync"
+	"unicode"
 )
-
-// errNotImplemented is returned by every operation whose behaviour is
-// described by its comment but is not supplied yet. Pure getters return the
-// current recorded value instead.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while issuing, consuming, revoking and expiring reset
 // tokens, moving accounts across their bounds and restoring a snapshot.
@@ -50,6 +52,9 @@ const (
 
 	MaxIssueBatch     = 256
 	MaxAccountIDBytes = 64
+
+	snapshotMagic   = "PWRL-RESET-LEDGER"
+	snapshotVersion = 1
 )
 
 // Config bounds one reset ledger. TokenTTL is the number of logical ticks a
@@ -124,7 +129,9 @@ type TokenStatus struct {
 
 // AccountStamp aggregates the retained tokens of one account. Live counts the
 // tokens that are still consumable; every other count is the number of
-// retained tokens in that terminal condition.
+// retained tokens in that terminal condition. Issued is the total number of
+// shells currently retained for the account, i.e. the sum of all five state
+// buckets.
 type AccountStamp struct {
 	Account    string
 	Issued     int
@@ -171,14 +178,77 @@ type Stats struct {
 type tokenEntry struct {
 	ticket ResetTicket
 	state  ResetState
+	acct   *accountEntry
+
+	// Indexes of this entry inside the three heaps. -1 means the entry is not
+	// currently a member of that heap. A live entry belongs to the expiry and
+	// sequence heaps; a terminal entry belongs to the sweep heap.
+	expIdx int
+	seqIdx int
+	swIdx  int
+
+	// tokIdx is the entry's position inside its account's retained shell
+	// slice, enabling O(1) swap removal during Sweep.
+	tokIdx int
 }
 
 // accountEntry groups the retained tokens of one account and keeps the
-// account-wide counters.
+// account-wide counters. tokens is the full retained shell set; its order is
+// not meaningful after swap removals and AccountTokens sorts newest first.
+// live is the exact set of currently consumable shells kept in issue order so
+// its first element is the oldest live token of the account.
 type accountEntry struct {
 	stamp      AccountStamp
 	tokens     []*tokenEntry
+	live       []*tokenEntry
 	lastActive uint64
+}
+
+// tokenHeap is a small index-aware min-heap over token entries. The ordering
+// and index bookkeeping are injected so one implementation serves the expiry
+// order (deadline then sequence), the ledger-wide live sequence order and the
+// sweep order (issue sequence).
+type tokenHeap struct {
+	items  []*tokenEntry
+	less   func(a, b *tokenEntry) bool
+	setIdx func(e *tokenEntry, idx int)
+}
+
+func (h tokenHeap) Len() int { return len(h.items) }
+
+func (h tokenHeap) Less(i, j int) bool { return h.less(h.items[i], h.items[j]) }
+
+func (h tokenHeap) Swap(i, j int) {
+	h.items[i], h.items[j] = h.items[j], h.items[i]
+	h.setIdx(h.items[i], i)
+	h.setIdx(h.items[j], j)
+}
+
+func (h *tokenHeap) Push(x any) {
+	e := x.(*tokenEntry)
+	h.setIdx(e, len(h.items))
+	h.items = append(h.items, e)
+}
+
+func (h *tokenHeap) Pop() any {
+	old := h.items
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	h.setIdx(e, -1)
+	h.items = old[:n-1]
+	return e
+}
+
+func expiryHeapLess(a, b *tokenEntry) bool {
+	if a.ticket.ExpiresAt != b.ticket.ExpiresAt {
+		return a.ticket.ExpiresAt < b.ticket.ExpiresAt
+	}
+	return a.ticket.Sequence < b.ticket.Sequence
+}
+
+func sequenceHeapLess(a, b *tokenEntry) bool {
+	return a.ticket.Sequence < b.ticket.Sequence
 }
 
 // PasswordResetLedger owns one reset-token store, the account index over that
@@ -190,9 +260,12 @@ type PasswordResetLedger struct {
 	mu       sync.Mutex
 	cfg      Config
 	sequence uint64
+	activity uint64
 	tokens   map[string]*tokenEntry
-	expiry   []*tokenEntry
 	accounts map[string]*accountEntry
+	expiry   tokenHeap
+	seqLive  tokenHeap
+	sweep    tokenHeap
 	stats    Stats
 }
 
@@ -205,6 +278,18 @@ func NewPasswordResetLedger(cfg Config) *PasswordResetLedger {
 		cfg:      cfg,
 		tokens:   make(map[string]*tokenEntry),
 		accounts: make(map[string]*accountEntry),
+		expiry: tokenHeap{
+			less:   expiryHeapLess,
+			setIdx: func(e *tokenEntry, idx int) { e.expIdx = idx },
+		},
+		seqLive: tokenHeap{
+			less:   sequenceHeapLess,
+			setIdx: func(e *tokenEntry, idx int) { e.seqIdx = idx },
+		},
+		sweep: tokenHeap{
+			less:   sequenceHeapLess,
+			setIdx: func(e *tokenEntry, idx int) { e.swIdx = idx },
+		},
 	}
 }
 
@@ -221,7 +306,19 @@ func (l *PasswordResetLedger) Config() Config {
 // count is rejected with ErrBudgetBelowUsage. Retained tokens, accounts, the
 // issue sequence and the counters are kept on success.
 func (l *PasswordResetLedger) Configure(cfg Config) error {
-	return errNotImplemented
+	if err := validateConfigBounds(cfg); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stats.Live > cfg.MaxTokens {
+		return ErrBudgetBelowUsage
+	}
+	if cfg.MaxPerAccount > cfg.MaxTokens {
+		return ErrBadConfig
+	}
+	l.cfg = cfg
+	return nil
 }
 
 // Issue validates the account identifier and records one token at the logical
@@ -234,7 +331,13 @@ func (l *PasswordResetLedger) Configure(cfg Config) error {
 // token stops being consumable and its shell stays retained until Sweep frees
 // it.
 func (l *PasswordResetLedger) Issue(account string, at int64) (ResetTicket, error) {
-	return ResetTicket{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !validAccountID(account) {
+		l.stats.Invalid++
+		return ResetTicket{}, ErrInvalidAccount
+	}
+	return l.issueLocked(account, at)
 }
 
 // IssueBatch validates the account identifier and the count before recording
@@ -243,7 +346,25 @@ func (l *PasswordResetLedger) Issue(account string, at int64) (ResetTicket, erro
 // MaxIssueBatch is rejected with ErrInvalidCount. The returned tickets are in
 // issue order.
 func (l *PasswordResetLedger) IssueBatch(account string, count int, at int64) ([]ResetTicket, error) {
-	return nil, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !validAccountID(account) {
+		l.stats.Invalid++
+		return nil, ErrInvalidAccount
+	}
+	if count < 1 || count > MaxIssueBatch {
+		l.stats.Invalid++
+		return nil, ErrInvalidCount
+	}
+	tickets := make([]ResetTicket, 0, count)
+	for i := 0; i < count; i++ {
+		ticket, err := l.issueLocked(account, at)
+		if err != nil {
+			return nil, err
+		}
+		tickets = append(tickets, ticket)
+	}
+	return tickets, nil
 }
 
 // Consume validates one token and performs exactly one token-store lookup. A
@@ -254,14 +375,69 @@ func (l *PasswordResetLedger) IssueBatch(account string, count int, at int64) ([
 // consumed, every other live token of the same account becomes revoked and the
 // ticket is returned; the token can never be consumed again.
 func (l *PasswordResetLedger) Consume(token string, at int64) (ResetTicket, error) {
-	return ResetTicket{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !validTokenFormat(token) {
+		l.stats.Invalid++
+		return ResetTicket{}, ErrInvalidToken
+	}
+	l.advanceExpiryLocked(at)
+
+	// The single token-store lookup of this decision.
+	entry := l.tokens[token]
+	if entry == nil {
+		return ResetTicket{}, ErrTokenUnknown
+	}
+	switch entry.state {
+	case ResetConsumed:
+		l.stats.Replayed++
+		return ResetTicket{}, ErrTokenConsumed
+	case ResetRevoked:
+		return ResetTicket{}, ErrTokenRevoked
+	case ResetExpired:
+		return ResetTicket{}, ErrTokenExpired
+	case ResetSuperseded:
+		return ResetTicket{}, ErrTokenSuperseded
+	}
+	if entry.ticket.ExpiresAt <= at {
+		l.terminalizeLocked(entry, ResetExpired)
+		return ResetTicket{}, ErrTokenExpired
+	}
+
+	// The state check and transition happen in the same critical section, so
+	// concurrent submissions for the same token are linearized: exactly one
+	// caller observes ResetLive and wins the consumption.
+	l.terminalizeLocked(entry, ResetConsumed)
+
+	siblings := make([]*tokenEntry, len(entry.acct.live))
+	copy(siblings, entry.acct.live)
+	for _, sibling := range siblings {
+		if sibling.state == ResetLive {
+			l.terminalizeLocked(sibling, ResetRevoked)
+		}
+	}
+	l.touchAccountLocked(entry.acct)
+	return entry.ticket, nil
 }
 
 // Inspect validates one token and reports its visible state after exactly one
 // token-store lookup. A live token at or past its expiry is reported and
 // recorded as expired. Inspecting never consumes a token.
 func (l *PasswordResetLedger) Inspect(token string, at int64) (TokenStatus, error) {
-	return TokenStatus{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !validTokenFormat(token) {
+		l.stats.Invalid++
+		return TokenStatus{}, ErrInvalidToken
+	}
+	l.stats.Inspected++
+	l.advanceExpiryLocked(at)
+
+	entry := l.tokens[token]
+	if entry == nil {
+		return TokenStatus{}, ErrTokenUnknown
+	}
+	return l.statusLocked(entry), nil
 }
 
 // Revoke marks one live token revoked and returns its ticket. The other tokens
@@ -270,7 +446,35 @@ func (l *PasswordResetLedger) Inspect(token string, at int64) (TokenStatus, erro
 // revoked token with ErrTokenRevoked and a superseded token with
 // ErrTokenSuperseded. An unknown token is rejected with ErrTokenUnknown.
 func (l *PasswordResetLedger) Revoke(token string, at int64) (ResetTicket, error) {
-	return ResetTicket{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !validTokenFormat(token) {
+		l.stats.Invalid++
+		return ResetTicket{}, ErrInvalidToken
+	}
+	l.advanceExpiryLocked(at)
+
+	entry := l.tokens[token]
+	if entry == nil {
+		return ResetTicket{}, ErrTokenUnknown
+	}
+	switch entry.state {
+	case ResetConsumed:
+		return ResetTicket{}, ErrTokenConsumed
+	case ResetRevoked:
+		return ResetTicket{}, ErrTokenRevoked
+	case ResetExpired:
+		return ResetTicket{}, ErrTokenExpired
+	case ResetSuperseded:
+		return ResetTicket{}, ErrTokenSuperseded
+	}
+	if entry.ticket.ExpiresAt <= at {
+		l.terminalizeLocked(entry, ResetExpired)
+		return ResetTicket{}, ErrTokenExpired
+	}
+	l.terminalizeLocked(entry, ResetRevoked)
+	l.touchAccountLocked(entry.acct)
+	return entry.ticket, nil
 }
 
 // RevokeAccount revokes every live token of one account and reports how many
@@ -278,14 +482,35 @@ func (l *PasswordResetLedger) Revoke(token string, at int64) (ResetTicket, error
 // left untouched. An unknown account is rejected with ErrAccountUnknown; a
 // known account without live tokens revokes zero tokens.
 func (l *PasswordResetLedger) RevokeAccount(account string, at int64) (int, error) {
-	return 0, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.advanceExpiryLocked(at)
+	acct := l.accounts[account]
+	if acct == nil {
+		return 0, ErrAccountUnknown
+	}
+	live := make([]*tokenEntry, len(acct.live))
+	copy(live, acct.live)
+	revoked := 0
+	for _, entry := range live {
+		if entry.state == ResetLive {
+			l.terminalizeLocked(entry, ResetRevoked)
+			revoked++
+		}
+	}
+	if revoked > 0 {
+		l.touchAccountLocked(acct)
+	}
+	return revoked, nil
 }
 
 // Expire records every live token whose expiry is at or before at as expired
 // and reports how many were recorded. The token shells stay retained and keep
 // occupying their account entries until Sweep frees them.
 func (l *PasswordResetLedger) Expire(at int64) (int, error) {
-	return 0, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.advanceExpiryLocked(at), nil
 }
 
 // Sweep frees up to SweepBatch terminal token shells oldest issue order first.
@@ -294,7 +519,20 @@ func (l *PasswordResetLedger) Expire(at int64) (int, error) {
 // completed call reports the freed shells, the remaining terminal shells and
 // the live count.
 func (l *PasswordResetLedger) Sweep() (SweepResult, error) {
-	return SweepResult{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	freed := 0
+	for freed < l.cfg.SweepBatch && l.sweep.Len() > 0 {
+		entry := heap.Pop(&l.sweep).(*tokenEntry)
+		l.releaseShellLocked(entry)
+		l.stats.Swept++
+		freed++
+	}
+	return SweepResult{
+		Freed:     freed,
+		Remaining: l.sweep.Len(),
+		Live:      l.stats.Live,
+	}, nil
 }
 
 // NextExpiry returns the earliest expiry among live tokens and true, or zero
@@ -302,19 +540,59 @@ func (l *PasswordResetLedger) Sweep() (SweepResult, error) {
 func (l *PasswordResetLedger) NextExpiry() (int64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	for l.expiry.Len() > 0 {
+		top := l.expiry.items[0]
+		if top.state == ResetLive {
+			return top.ticket.ExpiresAt, true
+		}
+		heap.Pop(&l.expiry)
+	}
 	return 0, false
 }
 
 // AccountReport returns the retained-token counters of one account. An unknown
 // account is rejected with ErrAccountUnknown.
 func (l *PasswordResetLedger) AccountReport(account string) (AccountStamp, error) {
-	return AccountStamp{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	acct := l.accounts[account]
+	if acct == nil {
+		return AccountStamp{}, ErrAccountUnknown
+	}
+	return acct.stamp, nil
 }
 
 // RecentAccounts lists account stamps newest activity first. A limit below one
 // returns an empty list.
 func (l *PasswordResetLedger) RecentAccounts(limit int) ([]AccountStamp, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return []AccountStamp{}, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	type recentAccount struct {
+		stamp      AccountStamp
+		lastActive uint64
+	}
+	recent := make([]recentAccount, 0, len(l.accounts))
+	for _, acct := range l.accounts {
+		recent = append(recent, recentAccount{stamp: acct.stamp, lastActive: acct.lastActive})
+	}
+	sort.Slice(recent, func(i, j int) bool {
+		if recent[i].lastActive != recent[j].lastActive {
+			return recent[i].lastActive > recent[j].lastActive
+		}
+		return recent[i].stamp.Account < recent[j].stamp.Account
+	})
+	count := limit
+	if count > len(recent) {
+		count = len(recent)
+	}
+	stamps := make([]AccountStamp, 0, count)
+	for i := 0; i < count; i++ {
+		stamps = append(stamps, recent[i].stamp)
+	}
+	return stamps, nil
 }
 
 // AccountTokens lists the retained tokens of one account newest first,
@@ -322,7 +600,29 @@ func (l *PasswordResetLedger) RecentAccounts(limit int) ([]AccountStamp, error) 
 // limit below one returns an empty list; an unknown account is rejected with
 // ErrAccountUnknown.
 func (l *PasswordResetLedger) AccountTokens(account string, limit int, at int64) ([]TokenStatus, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return []TokenStatus{}, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.advanceExpiryLocked(at)
+	acct := l.accounts[account]
+	if acct == nil {
+		return nil, ErrAccountUnknown
+	}
+	entries := make([]*tokenEntry, len(acct.tokens))
+	copy(entries, acct.tokens)
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].ticket.Sequence > entries[j].ticket.Sequence
+	})
+	if limit < len(entries) {
+		entries = entries[:limit]
+	}
+	statuses := make([]TokenStatus, 0, len(entries))
+	for _, entry := range entries {
+		statuses = append(statuses, l.statusLocked(entry))
+	}
+	return statuses, nil
 }
 
 // ForgetAccount removes one account and all of its retained token shells when
@@ -330,7 +630,24 @@ func (l *PasswordResetLedger) AccountTokens(account string, limit int, at int64)
 // account that still holds a live token is rejected with ErrAccountLive; an
 // unknown account with ErrAccountUnknown.
 func (l *PasswordResetLedger) ForgetAccount(account string) (int, error) {
-	return 0, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	acct := l.accounts[account]
+	if acct == nil {
+		return 0, ErrAccountUnknown
+	}
+	if acct.stamp.Live != 0 || len(acct.live) != 0 {
+		return 0, ErrAccountLive
+	}
+	freed := len(acct.tokens)
+	for _, entry := range acct.tokens {
+		if entry.swIdx >= 0 {
+			heap.Remove(&l.sweep, entry.swIdx)
+		}
+		delete(l.tokens, entry.ticket.Token)
+	}
+	delete(l.accounts, account)
+	return freed, nil
 }
 
 // AccountCount returns the number of known accounts, including accounts that
@@ -386,7 +703,131 @@ func (l *PasswordResetLedger) Stats() Stats {
 // the counters agree with each other. Any disagreement is reported as
 // ErrInconsistent.
 func (l *PasswordResetLedger) Verify() error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.sequence != l.stats.Issued {
+		return ErrInconsistent
+	}
+
+	liveTotal := 0
+	for token, entry := range l.tokens {
+		if entry == nil || entry.ticket.Token != token {
+			return ErrInconsistent
+		}
+		if !validTokenFormat(token) {
+			return ErrInconsistent
+		}
+		if entry.acct == nil {
+			return ErrInconsistent
+		}
+		acct := l.accounts[entry.ticket.Account]
+		if acct == nil || acct != entry.acct || acct.stamp.Account != entry.ticket.Account {
+			return ErrInconsistent
+		}
+		switch entry.state {
+		case ResetLive:
+			liveTotal++
+		case ResetConsumed, ResetRevoked, ResetExpired, ResetSuperseded:
+		default:
+			return ErrInconsistent
+		}
+	}
+	if l.stats.Live != liveTotal {
+		return ErrInconsistent
+	}
+
+	for name, acct := range l.accounts {
+		if acct.stamp.Account != name {
+			return ErrInconsistent
+		}
+		var issued, live, consumed, revoked, expired, superseded int
+		seen := make(map[*tokenEntry]struct{}, len(acct.tokens))
+		for i, entry := range acct.tokens {
+			if entry == nil || entry.acct != acct {
+				return ErrInconsistent
+			}
+			if entry.tokIdx != i {
+				return ErrInconsistent
+			}
+			if _, dup := seen[entry]; dup {
+				return ErrInconsistent
+			}
+			seen[entry] = struct{}{}
+			issued++
+			switch entry.state {
+			case ResetLive:
+				live++
+			case ResetConsumed:
+				consumed++
+			case ResetRevoked:
+				revoked++
+			case ResetExpired:
+				expired++
+			case ResetSuperseded:
+				superseded++
+			default:
+				return ErrInconsistent
+			}
+		}
+		want := AccountStamp{
+			Account: name, Issued: issued, Live: live,
+			Consumed: consumed, Revoked: revoked, Expired: expired, Superseded: superseded,
+		}
+		if acct.stamp != want {
+			return ErrInconsistent
+		}
+		if len(acct.live) != live {
+			return ErrInconsistent
+		}
+		for _, entry := range acct.live {
+			if entry.state != ResetLive {
+				return ErrInconsistent
+			}
+		}
+	}
+
+	if err := checkTokenHeap(&l.expiry, func(e *tokenEntry) int { return e.expIdx }, true); err != nil {
+		return err
+	}
+	if err := checkTokenHeap(&l.seqLive, func(e *tokenEntry) int { return e.seqIdx }, true); err != nil {
+		return err
+	}
+	if err := checkTokenHeap(&l.sweep, func(e *tokenEntry) int { return e.swIdx }, false); err != nil {
+		return err
+	}
+	if l.expiry.Len() != liveTotal || l.seqLive.Len() != liveTotal {
+		return ErrInconsistent
+	}
+	terminalTotal := len(l.tokens) - liveTotal
+	if l.sweep.Len() != terminalTotal {
+		return ErrInconsistent
+	}
+	return nil
+}
+
+func checkTokenHeap(h *tokenHeap, indexOf func(*tokenEntry) int, liveOnly bool) error {
+	for i, entry := range h.items {
+		if entry == nil {
+			return ErrInconsistent
+		}
+		if indexOf(entry) != i {
+			return ErrInconsistent
+		}
+		if liveOnly && entry.state != ResetLive {
+			return ErrInconsistent
+		}
+		if !liveOnly && entry.state == ResetLive {
+			return ErrInconsistent
+		}
+		if i > 0 {
+			parent := (i - 1) / 2
+			if h.Less(i, parent) {
+				return ErrInconsistent
+			}
+		}
+	}
+	return nil
 }
 
 // Snapshot returns one opaque, self-contained image of the ledger: the
@@ -395,14 +836,485 @@ func (l *PasswordResetLedger) Verify() error {
 // ledger. A ledger restored from the image answers every check and continues
 // every issue, consumption and expiry exactly like the source ledger.
 func (l *PasswordResetLedger) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	image := snapshotImage{
+		Magic:    snapshotMagic,
+		Version:  snapshotVersion,
+		Config:   l.cfg,
+		Sequence: l.sequence,
+		Activity: l.activity,
+		Stats:    l.stats,
+		Accounts: make([]snapshotAccount, 0, len(l.accounts)),
+		Tokens:   make([]snapshotToken, 0, len(l.tokens)),
+	}
+
+	names := make([]string, 0, len(l.accounts))
+	for name := range l.accounts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		acct := l.accounts[name]
+		image.Accounts = append(image.Accounts, snapshotAccount{
+			Stamp:      acct.stamp,
+			LastActive: acct.lastActive,
+		})
+	}
+
+	entries := make([]*tokenEntry, 0, len(l.tokens))
+	for _, entry := range l.tokens {
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].ticket.Sequence < entries[j].ticket.Sequence
+	})
+	for _, entry := range entries {
+		ticket := entry.ticket
+		image.Tokens = append(image.Tokens, snapshotToken{
+			Token:      ticket.Token,
+			Account:    ticket.Account,
+			Sequence:   ticket.Sequence,
+			IssuedAt:   ticket.IssuedAt,
+			ExpiresAt:  ticket.ExpiresAt,
+			Superseded: ticket.Superseded,
+			State:      entry.state,
+		})
+	}
+
+	data, err := json.Marshal(&image)
+	if err != nil {
+		return nil, fmt.Errorf("password reset ledger: encode snapshot: %w", err)
+	}
+	return data, nil
 }
 
 // Restore validates a snapshot in full and only then replaces the ledger
 // state. A nil, truncated, corrupted or internally inconsistent image is
 // rejected with ErrBadSnapshot and leaves the ledger unchanged.
 func (l *PasswordResetLedger) Restore(data []byte) error {
-	return errNotImplemented
+	image, err := decodeSnapshotImage(data)
+	if err != nil {
+		return ErrBadSnapshot
+	}
+	restored, err := buildRestoredLedger(image)
+	if err != nil {
+		return ErrBadSnapshot
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg = restored.cfg
+	l.sequence = restored.sequence
+	l.activity = restored.activity
+	l.stats = restored.stats
+	l.stats.Restores = restored.stats.Restores + 1
+	l.tokens = restored.tokens
+	l.accounts = restored.accounts
+	l.expiry = restored.expiry
+	l.seqLive = restored.seqLive
+	l.sweep = restored.sweep
+	return nil
+}
+
+// snapshotImage is the self-contained frozen form of the ledger.
+type snapshotImage struct {
+	Magic    string            `json:"magic"`
+	Version  int               `json:"version"`
+	Config   Config            `json:"config"`
+	Sequence uint64            `json:"sequence"`
+	Activity uint64            `json:"activity"`
+	Stats    Stats             `json:"stats"`
+	Accounts []snapshotAccount `json:"accounts"`
+	Tokens   []snapshotToken   `json:"tokens"`
+}
+
+type snapshotAccount struct {
+	Stamp      AccountStamp `json:"stamp"`
+	LastActive uint64       `json:"last_active"`
+}
+
+type snapshotToken struct {
+	Token      string     `json:"token"`
+	Account    string     `json:"account"`
+	Sequence   uint64     `json:"sequence"`
+	IssuedAt   int64      `json:"issued_at"`
+	ExpiresAt  int64      `json:"expires_at"`
+	Superseded int        `json:"superseded"`
+	State      ResetState `json:"state"`
+}
+
+func decodeSnapshotImage(data []byte) (*snapshotImage, error) {
+	if len(data) == 0 {
+		return nil, ErrBadSnapshot
+	}
+	var image snapshotImage
+	if err := json.Unmarshal(data, &image); err != nil {
+		return nil, err
+	}
+	if image.Magic != snapshotMagic || image.Version != snapshotVersion {
+		return nil, ErrBadSnapshot
+	}
+	return &image, nil
+}
+
+// buildRestoredLedger parses and cross-checks an image into fresh indexes. It
+// never touches the receiving ledger, so a rejected image leaves the live
+// state untouched.
+func buildRestoredLedger(image *snapshotImage) (*PasswordResetLedger, error) {
+	if err := validateResetConfig(image.Config); err != nil {
+		return nil, err
+	}
+	if image.Sequence != image.Stats.Issued {
+		return nil, ErrInconsistent
+	}
+
+	restored := NewPasswordResetLedger(image.Config)
+	restored.sequence = image.Sequence
+	restored.activity = image.Activity
+	restored.stats = image.Stats
+
+	accounts := make(map[string]*accountEntry, len(image.Accounts))
+	for _, record := range image.Accounts {
+		name := record.Stamp.Account
+		if !validAccountID(name) {
+			return nil, ErrInconsistent
+		}
+		if _, duplicate := accounts[name]; duplicate {
+			return nil, ErrInconsistent
+		}
+		acct := &accountEntry{stamp: record.Stamp, lastActive: record.LastActive}
+		accounts[name] = acct
+		restored.accounts[name] = acct
+	}
+
+	seenTokens := make(map[string]struct{}, len(image.Tokens))
+	seenSequences := make(map[uint64]struct{}, len(image.Tokens))
+	liveTotal := 0
+
+	for _, record := range image.Tokens {
+		if !validTokenFormat(record.Token) || !validAccountID(record.Account) {
+			return nil, ErrInconsistent
+		}
+		if record.State < ResetLive || record.State > ResetSuperseded {
+			return nil, ErrInconsistent
+		}
+		if record.Sequence == 0 || record.Sequence > image.Sequence {
+			return nil, ErrInconsistent
+		}
+		if record.ExpiresAt != record.IssuedAt+image.Config.TokenTTL {
+			return nil, ErrInconsistent
+		}
+		if _, duplicate := seenTokens[record.Token]; duplicate {
+			return nil, ErrInconsistent
+		}
+		if _, duplicate := seenSequences[record.Sequence]; duplicate {
+			return nil, ErrInconsistent
+		}
+		acct := accounts[record.Account]
+		if acct == nil {
+			return nil, ErrInconsistent
+		}
+		seenTokens[record.Token] = struct{}{}
+		seenSequences[record.Sequence] = struct{}{}
+
+		entry := &tokenEntry{
+			ticket: ResetTicket{
+				Token:      record.Token,
+				Account:    record.Account,
+				Sequence:   record.Sequence,
+				IssuedAt:   record.IssuedAt,
+				ExpiresAt:  record.ExpiresAt,
+				Superseded: record.Superseded,
+			},
+			state:  record.State,
+			acct:   acct,
+			expIdx: -1,
+			seqIdx: -1,
+			swIdx:  -1,
+		}
+		restored.tokens[record.Token] = entry
+		entry.tokIdx = len(acct.tokens)
+		acct.tokens = append(acct.tokens, entry)
+		if record.State == ResetLive {
+			liveTotal++
+			acct.live = append(acct.live, entry)
+		}
+	}
+
+	for name, acct := range restored.accounts {
+		var issued, live, consumed, revoked, expired, superseded int
+		for _, entry := range acct.tokens {
+			issued++
+			switch entry.state {
+			case ResetLive:
+				live++
+			case ResetConsumed:
+				consumed++
+			case ResetRevoked:
+				revoked++
+			case ResetExpired:
+				expired++
+			case ResetSuperseded:
+				superseded++
+			default:
+				return nil, ErrInconsistent
+			}
+		}
+		want := AccountStamp{
+			Account:    name,
+			Issued:     issued,
+			Live:       live,
+			Consumed:   consumed,
+			Revoked:    revoked,
+			Expired:    expired,
+			Superseded: superseded,
+		}
+		if acct.stamp != want {
+			return nil, ErrInconsistent
+		}
+	}
+	if liveTotal != image.Stats.Live {
+		return nil, ErrInconsistent
+	}
+
+	for _, entry := range restored.tokens {
+		switch entry.state {
+		case ResetLive:
+			heap.Push(&restored.expiry, entry)
+			heap.Push(&restored.seqLive, entry)
+		default:
+			heap.Push(&restored.sweep, entry)
+		}
+	}
+	return restored, nil
+}
+
+// issueLocked records one token. The caller holds l.mu.
+func (l *PasswordResetLedger) issueLocked(account string, at int64) (ResetTicket, error) {
+	acct := l.accounts[account]
+	if acct == nil {
+		acct = &accountEntry{stamp: AccountStamp{Account: account}}
+		l.accounts[account] = acct
+	}
+
+	superseded := 0
+	switch {
+	case len(acct.live) >= l.cfg.MaxPerAccount:
+		// Per-account ceiling takes precedence over the ledger-wide one.
+		l.terminalizeLocked(acct.live[0], ResetSuperseded)
+		superseded++
+	case l.stats.Live >= l.cfg.MaxTokens:
+		oldest := l.seqLive.items[0]
+		l.terminalizeLocked(oldest, ResetSuperseded)
+		superseded++
+	}
+
+	token, err := l.generateTokenLocked()
+	if err != nil {
+		return ResetTicket{}, err
+	}
+
+	l.sequence++
+	sequence := l.sequence
+	ticket := ResetTicket{
+		Token:      token,
+		Account:    acct.stamp.Account,
+		Sequence:   sequence,
+		IssuedAt:   at,
+		ExpiresAt:  at + l.cfg.TokenTTL,
+		Superseded: superseded,
+	}
+	entry := &tokenEntry{
+		ticket: ticket,
+		state:  ResetLive,
+		acct:   acct,
+		expIdx: -1,
+		seqIdx: -1,
+		swIdx:  -1,
+	}
+	l.tokens[token] = entry
+	entry.tokIdx = len(acct.tokens)
+	acct.tokens = append(acct.tokens, entry)
+	acct.live = append(acct.live, entry)
+	acct.stamp.Issued++
+	acct.stamp.Live++
+	l.stats.Issued++
+	l.stats.Live++
+	l.touchAccountLocked(acct)
+
+	heap.Push(&l.expiry, entry)
+	heap.Push(&l.seqLive, entry)
+	return ticket, nil
+}
+
+// generateTokenLocked returns a fresh ledger-unique 32-char lowercase hex
+// token. The uniqueness check is the single token-store lookup on issue.
+func (l *PasswordResetLedger) generateTokenLocked() (string, error) {
+	var random [16]byte
+	var encoded [TokenLength]byte
+	for {
+		if _, err := rand.Read(random[:]); err != nil {
+			return "", fmt.Errorf("password reset ledger: generate token: %w", err)
+		}
+		hex.Encode(encoded[:], random[:])
+		token := string(encoded[:])
+		if _, exists := l.tokens[token]; !exists {
+			return token, nil
+		}
+	}
+}
+
+// terminalizeLocked moves one live shell into a terminal state and keeps every
+// index, counter and the sweep order consistent. The caller holds l.mu and
+// entry.state must be ResetLive.
+func (l *PasswordResetLedger) terminalizeLocked(entry *tokenEntry, state ResetState) {
+	if entry.state != ResetLive {
+		return
+	}
+	entry.state = state
+	acct := entry.acct
+
+	acct.stamp.Live--
+	l.stats.Live--
+	switch state {
+	case ResetConsumed:
+		acct.stamp.Consumed++
+		l.stats.Consumed++
+	case ResetRevoked:
+		acct.stamp.Revoked++
+		l.stats.Revoked++
+	case ResetExpired:
+		acct.stamp.Expired++
+		l.stats.Expired++
+	case ResetSuperseded:
+		acct.stamp.Superseded++
+		l.stats.Superseded++
+	}
+
+	if entry.expIdx >= 0 {
+		heap.Remove(&l.expiry, entry.expIdx)
+	}
+	if entry.seqIdx >= 0 {
+		heap.Remove(&l.seqLive, entry.seqIdx)
+	}
+	acct.removeLive(entry)
+	heap.Push(&l.sweep, entry)
+}
+
+// releaseShellLocked drops one swept shell from the store and the account
+// index and adjusts the retained-account counters. The caller has already
+// removed the entry from the sweep heap.
+func (l *PasswordResetLedger) releaseShellLocked(entry *tokenEntry) {
+	acct := entry.acct
+	delete(l.tokens, entry.ticket.Token)
+	acct.removeToken(entry)
+	acct.stamp.Issued--
+	switch entry.state {
+	case ResetConsumed:
+		acct.stamp.Consumed--
+	case ResetRevoked:
+		acct.stamp.Revoked--
+	case ResetExpired:
+		acct.stamp.Expired--
+	case ResetSuperseded:
+		acct.stamp.Superseded--
+	}
+}
+
+// advanceExpiryLocked records every live token whose deadline is at or before
+// at. The expiry heap is ordered by deadline, so only the due prefix is
+// touched; the returned count is the number of newly expired tokens.
+func (l *PasswordResetLedger) advanceExpiryLocked(at int64) int {
+	expired := 0
+	for l.expiry.Len() > 0 {
+		top := l.expiry.items[0]
+		if top.ticket.ExpiresAt > at {
+			break
+		}
+		heap.Pop(&l.expiry)
+		if top.state == ResetLive {
+			l.terminalizeLocked(top, ResetExpired)
+			expired++
+		}
+	}
+	return expired
+}
+
+func (l *PasswordResetLedger) statusLocked(entry *tokenEntry) TokenStatus {
+	return TokenStatus{
+		Token:     entry.ticket.Token,
+		Account:   entry.ticket.Account,
+		State:     entry.state,
+		Sequence:  entry.ticket.Sequence,
+		IssuedAt:  entry.ticket.IssuedAt,
+		ExpiresAt: entry.ticket.ExpiresAt,
+	}
+}
+
+func (l *PasswordResetLedger) touchAccountLocked(acct *accountEntry) {
+	l.activity++
+	acct.lastActive = l.activity
+}
+
+func (a *accountEntry) removeLive(target *tokenEntry) {
+	for i, entry := range a.live {
+		if entry == target {
+			n := len(a.live)
+			copy(a.live[i:n-1], a.live[i+1:n])
+			a.live[n-1] = nil
+			a.live = a.live[:n-1]
+			return
+		}
+	}
+}
+
+// removeToken detaches one shell from the account slice in O(1) by swapping
+// the last element into the freed slot and repairing the moved entry index.
+func (a *accountEntry) removeToken(target *tokenEntry) {
+	i := target.tokIdx
+	last := len(a.tokens) - 1
+	if i < 0 || i > last || a.tokens[i] != target {
+		return
+	}
+	if i != last {
+		moved := a.tokens[last]
+		a.tokens[i] = moved
+		moved.tokIdx = i
+	}
+	a.tokens[last] = nil
+	a.tokens = a.tokens[:last]
+	target.tokIdx = -1
+}
+
+// validAccountID reports whether account is a non-empty identifier within
+// MaxAccountIDBytes that contains no Unicode whitespace or control character.
+func validAccountID(account string) bool {
+	if len(account) == 0 || len(account) > MaxAccountIDBytes {
+		return false
+	}
+	for _, r := range account {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// validTokenFormat reports whether token is exactly TokenLength lowercase
+// hexadecimal bytes.
+func validTokenFormat(token string) bool {
+	if len(token) != TokenLength {
+		return false
+	}
+	for i := 0; i < TokenLength; i++ {
+		c := token[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeResetConfig clips a configuration into the documented bounds.
@@ -437,19 +1349,31 @@ func normalizeResetConfig(cfg Config) Config {
 	return cfg
 }
 
-// validateResetConfig reports whether a configuration is inside the hard
-// bounds.
-func validateResetConfig(cfg Config) error {
+// validateConfigBounds reports whether every field is inside its hard bound.
+func validateConfigBounds(cfg Config) error {
 	if cfg.TokenTTL < MinTokenTTL || cfg.TokenTTL > MaxTokenTTL {
 		return ErrBadConfig
 	}
 	if cfg.MaxTokens < 1 || cfg.MaxTokens > MaxTotalTokens {
 		return ErrBadConfig
 	}
-	if cfg.MaxPerAccount < 1 || cfg.MaxPerAccount > MaxPerAccountTokens || cfg.MaxPerAccount > cfg.MaxTokens {
+	if cfg.MaxPerAccount < 1 || cfg.MaxPerAccount > MaxPerAccountTokens {
 		return ErrBadConfig
 	}
 	if cfg.SweepBatch < 1 || cfg.SweepBatch > MaxSweepBatch {
+		return ErrBadConfig
+	}
+	return nil
+}
+
+// validateResetConfig reports whether a configuration is inside the hard
+// bounds, including the per-account ceiling never exceeding the ledger-wide
+// ceiling.
+func validateResetConfig(cfg Config) error {
+	if err := validateConfigBounds(cfg); err != nil {
+		return err
+	}
+	if cfg.MaxPerAccount > cfg.MaxTokens {
 		return ErrBadConfig
 	}
 	return nil
