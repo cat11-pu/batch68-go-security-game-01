@@ -222,6 +222,7 @@ type AbuseReportLedger struct {
 	segments   []*segmentBucket
 	suppressed map[string]struct{}
 	stats      Stats
+	closedHeap closedReportHeap
 }
 
 // NewAbuseReportLedger returns a ready ledger. A zero or out-of-range
@@ -236,6 +237,7 @@ func NewAbuseReportLedger(cfg Config) *AbuseReportLedger {
 		dedup:      make(map[string]string),
 		segments:   []*segmentBucket{{stamp: SegmentStamp{Segment: 1, Current: true}}},
 		suppressed: make(map[string]struct{}),
+		closedHeap: make(closedReportHeap, 0),
 	}
 }
 
@@ -252,7 +254,7 @@ func (l *AbuseReportLedger) Config() Config {
 // rejected with ErrCapacityBelowUsage. On success the reports, the dedup index,
 // the current window, the acceptance sequence and the counters are kept.
 func (l *AbuseReportLedger) Configure(cfg Config) error {
-	return errNotImplemented
+	return l.configure(cfg)
 }
 
 // Submit validates and accepts one abuse report. A report id is 16 to 64
@@ -270,7 +272,7 @@ func (l *AbuseReportLedger) Configure(cfg Config) error {
 // the oldest closed report is evicted first; when no tracked report is closed
 // the submission is rejected with ErrCapacity and no state changes.
 func (l *AbuseReportLedger) Submit(id, target, fingerprint string, now int64) (SubmissionResult, error) {
-	return SubmissionResult{}, errNotImplemented
+	return l.submit(Submission{ID: id, Target: target, Fingerprint: fingerprint, Now: now})
 }
 
 // SubmitBatch validates the whole batch before accepting anything. A malformed
@@ -282,20 +284,20 @@ func (l *AbuseReportLedger) Submit(id, target, fingerprint string, now int64) (S
 // reports the new canonical reports, the folded duplicates, the evicted closed
 // reports and the current window.
 func (l *AbuseReportLedger) SubmitBatch(items []Submission) (BatchResult, error) {
-	return BatchResult{}, errNotImplemented
+	return l.submitBatch(items)
 }
 
 // Report returns one tracked canonical report after one report-table lookup. A
 // malformed id is rejected with ErrInvalidReport; an id that was never accepted,
 // was retired with its window or was evicted is rejected with ErrReportUnknown.
 func (l *AbuseReportLedger) Report(id string) (Report, error) {
-	return Report{}, errNotImplemented
+	return l.report(id)
 }
 
 // Status returns the lifecycle state of one tracked report. A malformed id is
 // rejected with ErrInvalidReport and an unknown id with ErrReportUnknown.
 func (l *AbuseReportLedger) Status(id string) (Status, error) {
-	return StatusOpen, errNotImplemented
+	return l.status(id)
 }
 
 // Triage moves one open report to the triaged state. A report that is already
@@ -303,14 +305,14 @@ func (l *AbuseReportLedger) Status(id string) (Status, error) {
 // ErrInvalidReport and an unknown id with ErrReportUnknown. The updated report
 // is returned.
 func (l *AbuseReportLedger) Triage(id string) (Report, error) {
-	return Report{}, errNotImplemented
+	return l.triage(id)
 }
 
 // Close moves one triaged report to the closed state. An open or already closed
 // report is rejected with ErrBadTransition; a malformed id with ErrInvalidReport
 // and an unknown id with ErrReportUnknown. The updated report is returned.
 func (l *AbuseReportLedger) Close(id string) (Report, error) {
-	return Report{}, errNotImplemented
+	return l.closeReport(id)
 }
 
 // Reopen moves one closed report back to the open state. A report that is open
@@ -318,7 +320,7 @@ func (l *AbuseReportLedger) Close(id string) (Report, error) {
 // ErrInvalidReport and an unknown id with ErrReportUnknown. The updated report
 // is returned.
 func (l *AbuseReportLedger) Reopen(id string) (Report, error) {
-	return Report{}, errNotImplemented
+	return l.reopen(id)
 }
 
 // Suppress marks one fingerprint as suppressed and returns how many tracked
@@ -327,7 +329,7 @@ func (l *AbuseReportLedger) Reopen(id string) (Report, error) {
 // with ErrFingerprintSuppressed until it is released; already tracked reports
 // are not removed.
 func (l *AbuseReportLedger) Suppress(fingerprint string) (int, error) {
-	return 0, errNotImplemented
+	return l.suppress(fingerprint)
 }
 
 // Unsuppress releases one suppressed fingerprint and reports whether it was
@@ -335,7 +337,7 @@ func (l *AbuseReportLedger) Suppress(fingerprint string) (int, error) {
 // ErrInvalidFingerprint. Releasing a fingerprint that is not suppressed returns
 // false and no error.
 func (l *AbuseReportLedger) Unsuppress(fingerprint string) (bool, error) {
-	return false, errNotImplemented
+	return l.unsuppress(fingerprint)
 }
 
 // FingerprintReport returns aggregate counts for one fingerprint over the
@@ -344,7 +346,7 @@ func (l *AbuseReportLedger) Unsuppress(fingerprint string) (bool, error) {
 // suppressed. A malformed fingerprint is rejected with ErrInvalidFingerprint.
 // A fingerprint without tracked reports returns zero counts and no error.
 func (l *AbuseReportLedger) FingerprintReport(fingerprint string) (FingerprintStamp, error) {
-	return FingerprintStamp{}, errNotImplemented
+	return l.fingerprintReport(fingerprint)
 }
 
 // RotateWindow seals the current dedup window and opens the next one. The
@@ -354,7 +356,7 @@ func (l *AbuseReportLedger) FingerprintReport(fingerprint string) (FingerprintSt
 // the new window. Rotation does not evict reports and never changes the
 // acceptance sequence.
 func (l *AbuseReportLedger) RotateWindow() (SegmentStamp, error) {
-	return SegmentStamp{}, errNotImplemented
+	return l.rotateWindow()
 }
 
 // Segment returns the current dedup window.
@@ -368,14 +370,14 @@ func (l *AbuseReportLedger) Segment() uint64 {
 // retired shell that has not been dropped by a sweep. A window that was never
 // opened, was already retired or was dropped is rejected with ErrSegmentUnknown.
 func (l *AbuseReportLedger) SegmentReport(segment uint64) (SegmentStamp, error) {
-	return SegmentStamp{}, errNotImplemented
+	return l.segmentReport(segment)
 }
 
 // RecentSegments lists tracked window stamps newest first, including the
 // current window and retired shells until they are dropped. A limit below one
 // returns an empty list.
 func (l *AbuseReportLedger) RecentSegments(limit int) ([]SegmentStamp, error) {
-	return nil, errNotImplemented
+	return l.recentSegments(limit)
 }
 
 // RetireSegment removes every tracked report accepted in one non-current dedup
@@ -385,7 +387,7 @@ func (l *AbuseReportLedger) RecentSegments(limit int) ([]SegmentStamp, error) {
 // stays reportable with zero reports until a sweep drops it, and the removed
 // entries stay pending for a later sweep.
 func (l *AbuseReportLedger) RetireSegment(segment uint64) (int, error) {
-	return 0, errNotImplemented
+	return l.retireSegment(segment)
 }
 
 // Sweep frees pending entries of retired windows, oldest first, at most
@@ -394,7 +396,7 @@ func (l *AbuseReportLedger) RetireSegment(segment uint64) (int, error) {
 // released entries, DroppedSegments the dropped shells, Remaining the entries
 // left for a later sweep, and Live and Segment describe the ledger afterwards.
 func (l *AbuseReportLedger) Sweep() (SweepResult, error) {
-	return SweepResult{}, errNotImplemented
+	return l.sweep()
 }
 
 // TargetReport returns aggregate counts for one target across tracked reports:
@@ -403,7 +405,7 @@ func (l *AbuseReportLedger) Sweep() (SweepResult, error) {
 // control-containing target is rejected with ErrInvalidTarget. A target without
 // tracked reports returns a zero stamp and no error.
 func (l *AbuseReportLedger) TargetReport(target string) (TargetStamp, error) {
-	return TargetStamp{}, errNotImplemented
+	return l.targetReport(target)
 }
 
 // LiveCount returns the number of tracked canonical reports.
@@ -438,7 +440,7 @@ func (l *AbuseReportLedger) Stats() Stats {
 // target accounting and the counters agree with each other. Any disagreement is
 // reported as ErrInconsistent.
 func (l *AbuseReportLedger) Verify() error {
-	return errNotImplemented
+	return l.verify()
 }
 
 // Snapshot returns one opaque, self-contained image of the ledger: the effective
@@ -448,14 +450,14 @@ func (l *AbuseReportLedger) Verify() error {
 // A ledger restored from the image answers every check and continues every
 // submission, transition and dedup decision exactly like the source ledger.
 func (l *AbuseReportLedger) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	return l.snapshot()
 }
 
 // Restore validates a snapshot in full and only then replaces the ledger state.
 // A nil, truncated, corrupted or internally inconsistent image is rejected with
 // ErrBadSnapshot and leaves the ledger unchanged.
 func (l *AbuseReportLedger) Restore(data []byte) error {
-	return errNotImplemented
+	return l.restore(data)
 }
 
 // normalizeAbuseConfig clips a configuration into the documented bounds.
