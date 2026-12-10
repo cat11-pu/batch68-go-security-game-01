@@ -1,18 +1,15 @@
 package task
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"sort"
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour is described by its
-// comment but has not been supplied yet. Read-only getters return their zero
-// value instead.
-var errNotImplemented = errors.New("not implemented")
-
-// Errors reported while registering players, applying results, inspecting and
-// rotating seasons, retiring players and seasons, compacting and restoring a
-// snapshot.
 var (
 	ErrInvalidPlayer  = errors.New("score streak ledger: invalid player id")
 	ErrPlayerExists   = errors.New("score streak ledger: player already registered")
@@ -29,7 +26,6 @@ var (
 	ErrInconsistent   = errors.New("score streak ledger: internal accounting inconsistent")
 )
 
-// Documented bounds and defaults for one score streak ledger.
 const (
 	DefaultSeasonLength  = 1000
 	MaxSeasonLength      = 1000000
@@ -44,28 +40,19 @@ const (
 	DefaultStreakCompact = 4096
 	MaxStreakCompact     = 65536
 	MaxPlayerIDLength    = 64
+
+	snapshotFormat  = "gsb-batch68-go-game-score-streak-ledger"
+	snapshotVersion = 1
 )
 
-// Outcome is one match result applied to a player.
 type Outcome string
 
-// The three outcomes accepted by Update and UpdateBatch.
 const (
 	OutcomeWin  Outcome = "win"
 	OutcomeLoss Outcome = "loss"
 	OutcomeDraw Outcome = "draw"
 )
 
-// Config bounds one score streak ledger. SeasonLength is the number of
-// accepted updates that fills one season and seals it automatically.
-// MaxPlayers is the hard ceiling on registered players. MaxSeasons is the
-// number of sealed seasons whose per-player records are retained; older
-// sealed seasons are retired as whole units. WinPoints is the score of a
-// first-streak win and StreakStep is the extra score for each consecutive win
-// beyond the first. CompactBatch bounds how many retired season shells one
-// compaction frees. A zero value is replaced by the documented default; the
-// constructor clips a value outside the hard bounds, while Configure rejects
-// it.
 type Config struct {
 	SeasonLength int
 	MaxPlayers   int
@@ -75,7 +62,6 @@ type Config struct {
 	CompactBatch int
 }
 
-// Stats is a point-in-time counter and gauge view of one ledger.
 type Stats struct {
 	Registrations  uint64
 	Duplicates     uint64
@@ -96,10 +82,6 @@ type Stats struct {
 	BestStreak     uint64
 }
 
-// PlayerStamp is the externally visible state of one registered player in the
-// current season. Sequence is the registration order starting at one. Streak
-// is the current consecutive-win streak, Best is the best streak of the
-// current season and Score is the current season score.
 type PlayerStamp struct {
 	PlayerID string
 	Season   uint64
@@ -113,10 +95,6 @@ type PlayerStamp struct {
 	Updates  uint64
 }
 
-// UpdateResult reports one applied result. Season is the season the result was
-// applied to. SealedSeason and OpenedSeason are non-zero only when the update
-// filled the season and rolled it over; the reported streak, best, score and
-// counters are the values after the update and before the rollover reset.
 type UpdateResult struct {
 	PlayerID     string
 	Season       uint64
@@ -132,17 +110,12 @@ type UpdateResult struct {
 	OpenedSeason uint64
 }
 
-// BatchUpdate summarizes one UpdateBatch call. Applied is the number of
-// results accepted by the batch, Sealed is the number of seasons that filled
-// and rolled over while applying the batch and Season is the current season
-// after the batch.
 type BatchUpdate struct {
 	Applied int
 	Sealed  int
 	Season  uint64
 }
 
-// PlayerSeasonRecord is the sealed record of one player in one season.
 type PlayerSeasonRecord struct {
 	PlayerID string
 	Season   uint64
@@ -155,12 +128,6 @@ type PlayerSeasonRecord struct {
 	Updates  uint64
 }
 
-// SeasonStamp describes one season. FirstUpdate and LastUpdate are the global
-// update sequence bounds of the season. Players is the number of players with
-// at least one update in the season and BestStreak is the best streak reached
-// in it. Sealed reports whether the season has ended, Retired reports whether
-// its per-player records have been dropped and Current reports whether it is
-// the season currently collecting updates.
 type SeasonStamp struct {
 	Season      uint64
 	FirstUpdate uint64
@@ -176,9 +143,6 @@ type SeasonStamp struct {
 	Current     bool
 }
 
-// SeasonEntry is one row of a season standings listing. Rows are ordered by
-// best streak descending, then score descending, then registration sequence
-// ascending.
 type SeasonEntry struct {
 	PlayerID string
 	Sequence uint64
@@ -186,9 +150,6 @@ type SeasonEntry struct {
 	Score    uint64
 }
 
-// CompactResult reports one compaction. Freed and Remaining count retired
-// season shells before and after the call, Seasons is the number of sealed
-// seasons still retained with records and Players is the live player count.
 type CompactResult struct {
 	Freed     int
 	Remaining int
@@ -196,8 +157,6 @@ type CompactResult struct {
 	Players   int
 }
 
-// playerRecord is the private state of one registered player in the current
-// season.
 type playerRecord struct {
 	id       string
 	sequence uint64
@@ -211,261 +170,1167 @@ type playerRecord struct {
 	updates  uint64
 }
 
-// seasonRecord is the private archive of one season. A retired season keeps
-// its stamp as a shell until compaction frees it, but drops its player map.
+type seasonPlayerRecord struct {
+	record   PlayerSeasonRecord
+	sequence uint64
+}
+
 type seasonRecord struct {
 	stamp   SeasonStamp
-	players map[string]PlayerSeasonRecord
+	players map[string]*seasonPlayerRecord
 }
 
-// ScoreStreakLedger owns the per-player win/loss streak ledger and the season
-// index that groups those records into seasons. The two subsystems share one
-// update sequence, one current season and one update budget: every applied
-// result advances the sequence, updates the player's season counters and, when
-// the season fills, seals the whole ledger into the season index and resets
-// the live counters for the next season. Sealed seasons keep their per-player
-// records until retention retires them as whole units.
 type ScoreStreakLedger struct {
-	mu       sync.Mutex
-	cfg      Config
-	season   uint64
-	sequence uint64
-	updates  int
-	players  map[string]*playerRecord
-	seasons  map[uint64]*seasonRecord
-	retired  []uint64
-	stats    Stats
+	mu             sync.Mutex
+	cfg            Config
+	season         uint64
+	sequence       uint64
+	updates        int
+	nextRegSeq     uint64
+	players        map[string]*playerRecord
+	seasons        map[uint64]*seasonRecord
+	current        *seasonRecord
+	activeRecords  []*playerRecord
+	retiredCurrent []*seasonPlayerRecord
+	participants   map[string]struct{}
+	sealedOrder    []uint64
+	retired        []uint64
+	stats          Stats
 }
 
-// NewScoreStreakLedger returns a ready ledger in season one. A zero or
-// out-of-range configuration is clipped to the documented defaults and hard
-// bounds; the returned object is never nil.
 func NewScoreStreakLedger(cfg Config) *ScoreStreakLedger {
 	cfg = normalizeStreakConfig(cfg)
-	return &ScoreStreakLedger{
-		cfg:     cfg,
-		season:  1,
-		players: make(map[string]*playerRecord),
-		seasons: make(map[uint64]*seasonRecord),
+	l := &ScoreStreakLedger{
+		cfg:          cfg,
+		season:       1,
+		players:      make(map[string]*playerRecord, cfg.MaxPlayers),
+		seasons:      make(map[uint64]*seasonRecord),
+		participants: make(map[string]struct{}),
 	}
+	l.current = l.openSeasonLocked(1)
+	return l
 }
 
-// Config returns the effective configuration of the ledger.
 func (l *ScoreStreakLedger) Config() Config {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.cfg
 }
 
-// Configure validates cfg and replaces the bounds used by subsequent
-// operations. Unlike the constructor it rejects a value outside the hard
-// bounds with ErrBadConfig and leaves the current state unchanged.
 func (l *ScoreStreakLedger) Configure(cfg Config) error {
-	return errNotImplemented
+	if err := validateStreakConfig(cfg); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg = cfg
+	return nil
 }
 
-// Register adds one player to the current season. A player ID is 1 to 64
-// lowercase letters, digits, '-' or '_'; anything else is rejected with
-// ErrInvalidPlayer before any state change. An already registered player is
-// rejected with ErrPlayerExists and a full MaxPlayers budget with ErrCapacity.
-// A player retired earlier may be registered again and receives the next
-// registration sequence. The first registration has sequence one. A successful
-// registration increments Registrations; a duplicate increments Duplicates and
-// a malformed attempt increments Invalid.
+func validPlayerID(playerID string) bool {
+	if len(playerID) == 0 || len(playerID) > MaxPlayerIDLength {
+		return false
+	}
+	for i := 0; i < len(playerID); i++ {
+		c := playerID[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validOutcome(outcome Outcome) bool {
+	switch outcome {
+	case OutcomeWin, OutcomeLoss, OutcomeDraw:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *ScoreStreakLedger) openSeasonLocked(season uint64) *seasonRecord {
+	record := &seasonRecord{
+		stamp:   SeasonStamp{Season: season, Current: true},
+		players: make(map[string]*seasonPlayerRecord),
+	}
+	l.seasons[season] = record
+	return record
+}
+
+func (l *ScoreStreakLedger) ensureCurrentLocked(player *playerRecord) {
+	if player.season == l.season {
+		return
+	}
+	player.season = l.season
+	player.streak = 0
+	player.best = 0
+	player.score = 0
+	player.wins = 0
+	player.losses = 0
+	player.draws = 0
+	player.updates = 0
+}
+
+func playerStampLocked(player *playerRecord) PlayerStamp {
+	return PlayerStamp{
+		PlayerID: player.id,
+		Season:   player.season,
+		Sequence: player.sequence,
+		Streak:   player.streak,
+		Best:     player.best,
+		Score:    player.score,
+		Wins:     player.wins,
+		Losses:   player.losses,
+		Draws:    player.draws,
+		Updates:  player.updates,
+	}
+}
+
 func (l *ScoreStreakLedger) Register(playerID string) (PlayerStamp, error) {
-	return PlayerStamp{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !validPlayerID(playerID) {
+		l.stats.Invalid++
+		return PlayerStamp{}, ErrInvalidPlayer
+	}
+	if _, exists := l.players[playerID]; exists {
+		l.stats.Duplicates++
+		return PlayerStamp{}, ErrPlayerExists
+	}
+	if len(l.players) >= l.cfg.MaxPlayers {
+		return PlayerStamp{}, ErrCapacity
+	}
+
+	l.nextRegSeq++
+	player := &playerRecord{
+		id:       playerID,
+		sequence: l.nextRegSeq,
+		season:   l.season,
+	}
+	l.players[playerID] = player
+	l.stats.Registrations++
+	l.stats.Players = len(l.players)
+	return playerStampLocked(player), nil
 }
 
-// Update applies one result to one registered player. A win increments the
-// current streak, raises the season best when the streak exceeds it and adds
-// WinPoints plus StreakStep for every consecutive win beyond the first; a loss
-// resets the current streak to zero without changing the score; a draw keeps
-// the streak and adds no score. Every accepted result is counted exactly once
-// and advances the global update sequence, and no two accepted results can
-// share a sequence. An unknown player is rejected with ErrPlayerUnknown and an
-// unknown outcome with ErrInvalidOutcome before any state change.
-//
-// The result is applied to the current season. When this update fills the
-// season to SeasonLength updates, the season is sealed into the season index,
-// every live player's season counters are reset and the next season opens; the
-// returned values describe the result before that reset and name the sealed
-// and opened seasons.
 func (l *ScoreStreakLedger) Update(playerID string, outcome Outcome) (UpdateResult, error) {
-	return UpdateResult{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !validPlayerID(playerID) {
+		return UpdateResult{}, ErrInvalidPlayer
+	}
+	if !validOutcome(outcome) {
+		return UpdateResult{}, ErrInvalidOutcome
+	}
+	player, exists := l.players[playerID]
+	if !exists {
+		return UpdateResult{}, ErrPlayerUnknown
+	}
+	return l.applyOutcomeLocked(player, outcome), nil
 }
 
-// UpdateBatch validates the player and every outcome first and applies the
-// whole batch only when all of them are valid; otherwise nothing is applied
-// and ErrPlayerUnknown or ErrInvalidOutcome is returned. Results are applied in
-// order and may cross one or more season boundaries; Applied, Sealed and the
-// resulting current season are reported.
 func (l *ScoreStreakLedger) UpdateBatch(playerID string, outcomes []Outcome) (BatchUpdate, error) {
-	return BatchUpdate{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !validPlayerID(playerID) {
+		return BatchUpdate{}, ErrInvalidPlayer
+	}
+	player, exists := l.players[playerID]
+	if !exists {
+		return BatchUpdate{}, ErrPlayerUnknown
+	}
+	for _, outcome := range outcomes {
+		if !validOutcome(outcome) {
+			return BatchUpdate{}, ErrInvalidOutcome
+		}
+	}
+
+	batch := BatchUpdate{Applied: len(outcomes), Season: l.season}
+	for _, outcome := range outcomes {
+		result := l.applyOutcomeLocked(player, outcome)
+		if result.SealedSeason != 0 {
+			batch.Sealed++
+		}
+	}
+	batch.Season = l.season
+	return batch, nil
 }
 
-// Player returns the visible current-season state of one registered player. An
-// unknown player is rejected with ErrPlayerUnknown.
+func (l *ScoreStreakLedger) applyOutcomeLocked(player *playerRecord, outcome Outcome) UpdateResult {
+	l.ensureCurrentLocked(player)
+	if player.updates == 0 {
+		if _, seen := l.participants[player.id]; !seen {
+			l.participants[player.id] = struct{}{}
+			l.current.stamp.Players++
+		}
+		l.activeRecords = append(l.activeRecords, player)
+	}
+
+	result := UpdateResult{
+		PlayerID: player.id,
+		Season:   l.season,
+		Outcome:  outcome,
+	}
+
+	switch outcome {
+	case OutcomeWin:
+		player.streak++
+		if player.streak > player.best {
+			player.best = player.streak
+		}
+		player.score += uint64(l.cfg.WinPoints) + uint64(l.cfg.StreakStep)*(player.streak-1)
+		player.wins++
+		l.stats.Wins++
+		l.current.stamp.Wins++
+	case OutcomeLoss:
+		player.streak = 0
+		player.losses++
+		l.stats.Losses++
+		l.current.stamp.Losses++
+	case OutcomeDraw:
+		player.draws++
+		l.stats.Draws++
+		l.current.stamp.Draws++
+	}
+
+	player.updates++
+	l.sequence++
+	l.updates++
+	l.stats.Updates++
+	l.stats.Sequence = l.sequence
+
+	stamp := l.current.stamp
+	if stamp.FirstUpdate == 0 {
+		stamp.FirstUpdate = l.sequence
+	}
+	stamp.LastUpdate = l.sequence
+	stamp.Updates++
+	if player.best > stamp.BestStreak {
+		stamp.BestStreak = player.best
+	}
+	l.current.stamp = stamp
+	if player.best > l.stats.BestStreak {
+		l.stats.BestStreak = player.best
+	}
+
+	result.Streak = player.streak
+	result.Best = player.best
+	result.Score = player.score
+	result.Wins = player.wins
+	result.Losses = player.losses
+	result.Draws = player.draws
+	result.Updates = player.updates
+
+	if l.updates >= l.cfg.SeasonLength {
+		sealed := l.sealCurrentLocked()
+		result.SealedSeason = sealed.Season
+		result.OpenedSeason = l.season
+	}
+	return result
+}
+
+func (l *ScoreStreakLedger) sealCurrentLocked() SeasonStamp {
+	oldSeason := l.season
+	sealed := l.current
+	archived := make(map[string]*seasonPlayerRecord, len(l.activeRecords))
+
+	for _, player := range l.activeRecords {
+		live, exists := l.players[player.id]
+		if !exists || live != player {
+			continue
+		}
+		record := PlayerSeasonRecord{
+			PlayerID: player.id,
+			Season:   oldSeason,
+			Streak:   player.streak,
+			Best:     player.best,
+			Score:    player.score,
+			Wins:     player.wins,
+			Losses:   player.losses,
+			Draws:    player.draws,
+			Updates:  player.updates,
+		}
+		archived[player.id] = &seasonPlayerRecord{record: record, sequence: player.sequence}
+
+		player.season = oldSeason + 1
+		player.streak = 0
+		player.best = 0
+		player.score = 0
+		player.wins = 0
+		player.losses = 0
+		player.draws = 0
+		player.updates = 0
+	}
+
+	for _, frozen := range l.retiredCurrent {
+		key := frozen.record.PlayerID
+		existing, exists := archived[key]
+		if !exists {
+			archived[key] = frozen
+			continue
+		}
+		archived[key] = mergeSeasonPlayerRecords(existing, frozen)
+	}
+
+	sealed.players = archived
+	sealed.stamp.Sealed = true
+	sealed.stamp.Current = false
+	sealed.stamp.Retired = false
+
+	l.sealedOrder = append(l.sealedOrder, oldSeason)
+	l.stats.SeasonRolls++
+
+	for len(l.sealedOrder) > l.cfg.MaxSeasons {
+		oldest := l.sealedOrder[0]
+		l.sealedOrder = l.sealedOrder[1:]
+		l.retireSeasonLocked(oldest)
+	}
+
+	l.season = oldSeason + 1
+	l.updates = 0
+	l.activeRecords = nil
+	l.retiredCurrent = nil
+	l.participants = make(map[string]struct{})
+	l.current = l.openSeasonLocked(l.season)
+	l.stats.Season = l.season
+	l.stats.SeasonUpdates = 0
+	return sealed.stamp
+}
+
+func (l *ScoreStreakLedger) retireSeasonLocked(season uint64) int {
+	record := l.seasons[season]
+	dropped := len(record.players)
+	record.players = nil
+	record.stamp.Retired = true
+	l.retired = append(l.retired, season)
+	l.stats.RetiredSeasons++
+	return dropped
+}
+
+func (l *ScoreStreakLedger) removeSealedOrderLocked(season uint64) {
+	for i, id := range l.sealedOrder {
+		if id == season {
+			l.sealedOrder = append(l.sealedOrder[:i], l.sealedOrder[i+1:]...)
+			return
+		}
+	}
+}
+
 func (l *ScoreStreakLedger) Player(playerID string) (PlayerStamp, error) {
-	return PlayerStamp{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	player, exists := l.players[playerID]
+	if !exists {
+		return PlayerStamp{}, ErrPlayerUnknown
+	}
+	l.ensureCurrentLocked(player)
+	return playerStampLocked(player), nil
 }
 
-// Streak returns the current consecutive-win streak of one registered player.
-// An unknown player is rejected with ErrPlayerUnknown.
 func (l *ScoreStreakLedger) Streak(playerID string) (uint64, error) {
-	return 0, errNotImplemented
+	stamp, err := l.Player(playerID)
+	if err != nil {
+		return 0, err
+	}
+	return stamp.Streak, nil
 }
 
-// Best returns the best streak of the current season of one registered player.
-// An unknown player is rejected with ErrPlayerUnknown.
 func (l *ScoreStreakLedger) Best(playerID string) (uint64, error) {
-	return 0, errNotImplemented
+	stamp, err := l.Player(playerID)
+	if err != nil {
+		return 0, err
+	}
+	return stamp.Best, nil
 }
 
-// Score returns the current-season score of one registered player. An unknown
-// player is rejected with ErrPlayerUnknown.
 func (l *ScoreStreakLedger) Score(playerID string) (uint64, error) {
-	return 0, errNotImplemented
+	stamp, err := l.Player(playerID)
+	if err != nil {
+		return 0, err
+	}
+	return stamp.Score, nil
 }
 
-// PlayerSeason returns the sealed record of one player in one season. The
-// current season is answered from the live ledger. A season that was never
-// opened is rejected with ErrSeasonUnknown, a season whose records were
-// retired with ErrSeasonRetired and a retained season in which the player has
-// no update with ErrNoSeasonRecord.
 func (l *ScoreStreakLedger) PlayerSeason(playerID string, season uint64) (PlayerSeasonRecord, error) {
-	return PlayerSeasonRecord{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if season == l.season {
+		player, exists := l.players[playerID]
+		if !exists {
+			return PlayerSeasonRecord{}, ErrPlayerUnknown
+		}
+		l.ensureCurrentLocked(player)
+		return PlayerSeasonRecord{
+			PlayerID: player.id,
+			Season:   season,
+			Streak:   player.streak,
+			Best:     player.best,
+			Score:    player.score,
+			Wins:     player.wins,
+			Losses:   player.losses,
+			Draws:    player.draws,
+			Updates:  player.updates,
+		}, nil
+	}
+
+	record, exists := l.seasons[season]
+	if !exists {
+		return PlayerSeasonRecord{}, ErrSeasonUnknown
+	}
+	if record.stamp.Retired {
+		return PlayerSeasonRecord{}, ErrSeasonRetired
+	}
+	archived, exists := record.players[playerID]
+	if !exists {
+		return PlayerSeasonRecord{}, ErrNoSeasonRecord
+	}
+	return archived.record, nil
 }
 
-// Season returns the current season number.
 func (l *ScoreStreakLedger) Season() uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.season
 }
 
-// SeasonUpdates returns the number of updates accepted in the current season.
 func (l *ScoreStreakLedger) SeasonUpdates() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.updates
 }
 
-// SeasonReport returns the stamp of one season. A season that was never opened
-// or was already freed by compaction is rejected with ErrSeasonUnknown; a
-// retired season still returns its stamp with Retired true.
 func (l *ScoreStreakLedger) SeasonReport(season uint64) (SeasonStamp, error) {
-	return SeasonStamp{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if season == l.season {
+		return l.current.stamp, nil
+	}
+	record, exists := l.seasons[season]
+	if !exists {
+		return SeasonStamp{}, ErrSeasonUnknown
+	}
+	return record.stamp, nil
 }
 
-// RecentSeasons lists the retained seasons newest first: the current season
-// first, followed by sealed seasons that still retain records. Retired season
-// shells are not listed. A non-positive limit returns an empty list.
 func (l *ScoreStreakLedger) RecentSeasons(limit int) ([]SeasonStamp, error) {
-	return nil, errNotImplemented
+	if limit <= 0 {
+		return []SeasonStamp{}, nil
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	reports := make([]SeasonStamp, 0, len(l.sealedOrder)+1)
+	reports = append(reports, l.current.stamp)
+	for i := len(l.sealedOrder) - 1; i >= 0; i-- {
+		record := l.seasons[l.sealedOrder[i]]
+		if record != nil {
+			reports = append(reports, record.stamp)
+		}
+	}
+	if limit < len(reports) {
+		reports = reports[:limit]
+	}
+	return reports, nil
 }
 
-// SeasonTop returns up to limit standings rows of one season, ordered by best
-// streak descending, score descending and registration sequence ascending. The
-// current season is answered from the live ledger. A non-positive limit returns
-// an empty list; an unknown season is rejected with ErrSeasonUnknown and a
-// retired season with ErrSeasonRetired.
 func (l *ScoreStreakLedger) SeasonTop(season uint64, limit int) ([]SeasonEntry, error) {
-	return nil, errNotImplemented
+	if limit <= 0 {
+		return []SeasonEntry{}, nil
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	entries := make([]SeasonEntry, 0)
+	if season == l.season {
+		for _, player := range l.activeRecords {
+			live, exists := l.players[player.id]
+			if !exists || live != player {
+				continue
+			}
+			l.ensureCurrentLocked(player)
+			if player.updates == 0 {
+				continue
+			}
+			entries = append(entries, SeasonEntry{
+				PlayerID: player.id,
+				Sequence: player.sequence,
+				Best:     player.best,
+				Score:    player.score,
+			})
+		}
+	} else {
+		record, exists := l.seasons[season]
+		if !exists {
+			return nil, ErrSeasonUnknown
+		}
+		if record.stamp.Retired {
+			return nil, ErrSeasonRetired
+		}
+		for playerID, archived := range record.players {
+			entries = append(entries, SeasonEntry{
+				PlayerID: playerID,
+				Sequence: archived.sequence,
+				Best:     archived.record.Best,
+				Score:    archived.record.Score,
+			})
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Best != entries[j].Best {
+			return entries[i].Best > entries[j].Best
+		}
+		if entries[i].Score != entries[j].Score {
+			return entries[i].Score > entries[j].Score
+		}
+		return entries[i].Sequence < entries[j].Sequence
+	})
+	if len(entries) > limit {
+		entries = entries[:limit]
+	}
+	return entries, nil
 }
 
-// RotateSeason seals the current season and opens the next one. Sealing copies
-// every live player's season record into the season index, applies the season
-// retention bound and resets the live counters. A current season without any
-// update is rejected with ErrSeasonEmpty. The returned stamp describes the
-// season that was just sealed.
 func (l *ScoreStreakLedger) RotateSeason() (SeasonStamp, error) {
-	return SeasonStamp{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.updates == 0 {
+		return SeasonStamp{}, ErrSeasonEmpty
+	}
+	return l.sealCurrentLocked(), nil
 }
 
-// RetirePlayer removes one registered player from the live ledger. The player's
-// already sealed season records stay in the season index. An unknown player is
-// rejected with ErrPlayerUnknown. A retired player may be registered again with
-// a fresh registration sequence.
 func (l *ScoreStreakLedger) RetirePlayer(playerID string) (PlayerStamp, error) {
-	return PlayerStamp{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	player, exists := l.players[playerID]
+	if !exists {
+		return PlayerStamp{}, ErrPlayerUnknown
+	}
+	l.ensureCurrentLocked(player)
+	stamp := playerStampLocked(player)
+	if player.updates > 0 {
+		l.retiredCurrent = append(l.retiredCurrent, &seasonPlayerRecord{
+			record: PlayerSeasonRecord{
+				PlayerID: player.id,
+				Season:   l.season,
+				Streak:   player.streak,
+				Best:     player.best,
+				Score:    player.score,
+				Wins:     player.wins,
+				Losses:   player.losses,
+				Draws:    player.draws,
+				Updates:  player.updates,
+			},
+			sequence: player.sequence,
+		})
+	}
+	delete(l.players, playerID)
+	l.stats.RetiredPlayers++
+	l.stats.Players = len(l.players)
+	return stamp, nil
 }
 
-// RetireSeason drops the per-player records of one sealed season while keeping
-// its stamp as a shell until compaction. The current season is rejected with
-// ErrSeasonCurrent, an unknown season with ErrSeasonUnknown and an already
-// retired season with ErrSeasonRetired. The return value is the number of
-// player records dropped.
 func (l *ScoreStreakLedger) RetireSeason(season uint64) (int, error) {
-	return 0, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if season == l.season {
+		return 0, ErrSeasonCurrent
+	}
+	record, exists := l.seasons[season]
+	if !exists {
+		return 0, ErrSeasonUnknown
+	}
+	if record.stamp.Current {
+		return 0, ErrSeasonCurrent
+	}
+	if record.stamp.Retired {
+		return 0, ErrSeasonRetired
+	}
+
+	dropped := l.retireSeasonLocked(season)
+	l.removeSealedOrderLocked(season)
+	return dropped, nil
 }
 
-// Compact frees up to CompactBatch retired season shells, oldest first. The
-// completed call reports the freed shells, the shells left for a later call,
-// the number of sealed seasons still retaining records and the live player
-// count.
 func (l *ScoreStreakLedger) Compact() (CompactResult, error) {
-	return CompactResult{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	batch := l.cfg.CompactBatch
+	freed := 0
+	for freed < batch && len(l.retired) > 0 {
+		season := l.retired[0]
+		l.retired = l.retired[1:]
+		delete(l.seasons, season)
+		freed++
+	}
+
+	retainedSeasons := 0
+	for _, season := range l.sealedOrder {
+		if record := l.seasons[season]; record != nil && !record.stamp.Retired {
+			retainedSeasons++
+		}
+	}
+
+	l.stats.Compactions++
+	return CompactResult{
+		Freed:     freed,
+		Remaining: len(l.retired),
+		Seasons:   retainedSeasons,
+		Players:   len(l.players),
+	}, nil
 }
 
-// Capacity returns the effective player ceiling.
 func (l *ScoreStreakLedger) Capacity() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.cfg.MaxPlayers
 }
 
-// PlayerCount returns the number of live registered players.
 func (l *ScoreStreakLedger) PlayerCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.players)
 }
 
-// Sequence returns the global update sequence, which is the number of accepted
-// results.
 func (l *ScoreStreakLedger) Sequence() uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.sequence
 }
 
-// Stats returns the counters and current gauges of the ledger.
 func (l *ScoreStreakLedger) Stats() Stats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	stats := l.stats
+	stats.Players = len(l.players)
 	stats.Season = l.season
 	stats.SeasonUpdates = l.updates
 	stats.Sequence = l.sequence
 	return stats
 }
 
-// Verify checks that the live ledger, the season index, the retention order and
-// the counters agree with each other. Any disagreement is reported as
-// ErrInconsistent.
 func (l *ScoreStreakLedger) Verify() error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.verifyLocked()
 }
 
-// Snapshot returns one opaque, self-contained image of the ledger: the
-// effective configuration, the current season, the update sequence, every
-// live player record, every retained season with its per-player records,
-// every retired season shell, the retention order and the counters. A ledger
-// restored from the image answers every check and continues every update
-// exactly like the source ledger.
+func (l *ScoreStreakLedger) verifyLocked() error {
+	if err := validateStreakConfig(l.cfg); err != nil {
+		return ErrInconsistent
+	}
+	if l.season == 0 || l.sequence != l.stats.Updates || l.nextRegSeq != l.stats.Registrations {
+		return ErrInconsistent
+	}
+	if l.current == nil || l.seasons[l.season] != l.current {
+		return ErrInconsistent
+	}
+	currentStamp := l.current.stamp
+	if currentStamp.Season != l.season || !currentStamp.Current || currentStamp.Sealed || currentStamp.Retired {
+		return ErrInconsistent
+	}
+	if int(currentStamp.Updates) != l.updates {
+		return ErrInconsistent
+	}
+	if l.stats.Wins+l.stats.Losses+l.stats.Draws != l.stats.Updates {
+		return ErrInconsistent
+	}
+	if l.stats.SeasonRolls != l.season-1 {
+		return ErrInconsistent
+	}
+	if len(l.players) != l.stats.Players {
+		return ErrInconsistent
+	}
+	if len(l.participants) != currentStamp.Players {
+		return ErrInconsistent
+	}
+
+	seenSequences := make(map[uint64]struct{}, len(l.players))
+	for playerID, player := range l.players {
+		if player == nil || player.id != playerID || !validPlayerID(playerID) {
+			return ErrInconsistent
+		}
+		if player.sequence == 0 || player.sequence > l.nextRegSeq {
+			return ErrInconsistent
+		}
+		if _, duplicate := seenSequences[player.sequence]; duplicate {
+			return ErrInconsistent
+		}
+		seenSequences[player.sequence] = struct{}{}
+		if player.season > l.season {
+			return ErrInconsistent
+		}
+		if player.season != l.season && (player.streak != 0 || player.best != 0 || player.score != 0 ||
+			player.wins != 0 || player.losses != 0 || player.draws != 0 || player.updates != 0) {
+			return ErrInconsistent
+		}
+	}
+
+	for playerID := range l.participants {
+		if !validPlayerID(playerID) {
+			return ErrInconsistent
+		}
+	}
+	for _, frozen := range l.retiredCurrent {
+		if frozen == nil {
+			return ErrInconsistent
+		}
+		entry := frozen.record
+		if frozen.sequence == 0 || entry.Season != l.season || !validPlayerID(entry.PlayerID) || entry.Updates == 0 {
+			return ErrInconsistent
+		}
+		if entry.Wins+entry.Losses+entry.Draws != entry.Updates || entry.Streak > entry.Best {
+			return ErrInconsistent
+		}
+		if _, seen := l.participants[entry.PlayerID]; !seen {
+			return ErrInconsistent
+		}
+	}
+
+	retiredQueue := make(map[uint64]struct{}, len(l.retired))
+	for _, season := range l.retired {
+		if season == 0 {
+			return ErrInconsistent
+		}
+		if _, duplicate := retiredQueue[season]; duplicate {
+			return ErrInconsistent
+		}
+		retiredQueue[season] = struct{}{}
+	}
+
+	sealedOrder := make(map[uint64]struct{}, len(l.sealedOrder))
+	var previousSeason uint64
+	for _, season := range l.sealedOrder {
+		record := l.seasons[season]
+		if record == nil || record.stamp.Season != season || record.stamp.Retired || !record.stamp.Sealed {
+			return ErrInconsistent
+		}
+		if season <= previousSeason {
+			return ErrInconsistent
+		}
+		previousSeason = season
+		if _, duplicate := sealedOrder[season]; duplicate {
+			return ErrInconsistent
+		}
+		sealedOrder[season] = struct{}{}
+		if _, retired := retiredQueue[season]; retired {
+			return ErrInconsistent
+		}
+	}
+
+	for season, record := range l.seasons {
+		if record == nil || record.stamp.Season != season || season == 0 || season > l.season {
+			return ErrInconsistent
+		}
+		stamp := record.stamp
+		if season == l.season {
+			if !stamp.Current || stamp.Sealed || stamp.Retired || len(record.players) != 0 {
+				return ErrInconsistent
+			}
+			continue
+		}
+		if !stamp.Sealed || stamp.Current {
+			return ErrInconsistent
+		}
+		if stamp.Updates == 0 || stamp.FirstUpdate == 0 || stamp.LastUpdate == 0 ||
+			stamp.Updates != stamp.LastUpdate-stamp.FirstUpdate+1 {
+			return ErrInconsistent
+		}
+		if stamp.Retired {
+			if len(record.players) != 0 {
+				return ErrInconsistent
+			}
+			if _, queued := retiredQueue[season]; !queued {
+				return ErrInconsistent
+			}
+			if _, ordered := sealedOrder[season]; ordered {
+				return ErrInconsistent
+			}
+			continue
+		}
+		if _, queued := retiredQueue[season]; queued {
+			return ErrInconsistent
+		}
+		if len(record.players) == 0 || stamp.Players != len(record.players) {
+			return ErrInconsistent
+		}
+
+		var wins, losses, draws, updates uint64
+		var best uint64
+		archiveSequences := make(map[uint64]struct{}, len(record.players))
+		for playerID, archived := range record.players {
+			if archived == nil || archived.record.PlayerID != playerID || archived.record.Season != season {
+				return ErrInconsistent
+			}
+			entry := archived.record
+			if !validPlayerID(playerID) || entry.Updates == 0 || archived.sequence == 0 {
+				return ErrInconsistent
+			}
+			if entry.Wins+entry.Losses+entry.Draws != entry.Updates {
+				return ErrInconsistent
+			}
+			if entry.Streak > entry.Best {
+				return ErrInconsistent
+			}
+			if _, duplicate := archiveSequences[archived.sequence]; duplicate {
+				return ErrInconsistent
+			}
+			archiveSequences[archived.sequence] = struct{}{}
+			wins += entry.Wins
+			losses += entry.Losses
+			draws += entry.Draws
+			updates += entry.Updates
+			if entry.Best > best {
+				best = entry.Best
+			}
+		}
+		if wins != stamp.Wins || losses != stamp.Losses || draws != stamp.Draws ||
+			updates != stamp.Updates || best != stamp.BestStreak {
+			return ErrInconsistent
+		}
+	}
+
+	for season := range retiredQueue {
+		record := l.seasons[season]
+		if record == nil || !record.stamp.Retired {
+			return ErrInconsistent
+		}
+	}
+	return nil
+}
+
+func mergeSeasonPlayerRecords(left, right *seasonPlayerRecord) *seasonPlayerRecord {
+	latest := left
+	if right.sequence > left.sequence {
+		latest = right
+	}
+	merged := latest.record
+	merged.Best = maxUint64(left.record.Best, right.record.Best)
+	merged.Score = left.record.Score + right.record.Score
+	merged.Wins = left.record.Wins + right.record.Wins
+	merged.Losses = left.record.Losses + right.record.Losses
+	merged.Draws = left.record.Draws + right.record.Draws
+	merged.Updates = left.record.Updates + right.record.Updates
+	merged.Streak = latest.record.Streak
+	merged.Season = latest.record.Season
+	merged.PlayerID = latest.record.PlayerID
+	return &seasonPlayerRecord{record: merged, sequence: latest.sequence}
+}
+
+func maxUint64(left, right uint64) uint64 {
+	if left > right {
+		return left
+	}
+	return right
+}
+
+type snapshotEnvelope struct {
+	Format   string          `json:"format"`
+	Version  int             `json:"version"`
+	Checksum string          `json:"checksum"`
+	State    json.RawMessage `json:"state"`
+}
+
+type snapshotPlayer struct {
+	PlayerID string `json:"player_id"`
+	Sequence uint64 `json:"sequence"`
+	Season   uint64 `json:"season"`
+	Streak   uint64 `json:"streak"`
+	Best     uint64 `json:"best"`
+	Score    uint64 `json:"score"`
+	Wins     uint64 `json:"wins"`
+	Losses   uint64 `json:"losses"`
+	Draws    uint64 `json:"draws"`
+	Updates  uint64 `json:"updates"`
+}
+
+type snapshotSeasonPlayer struct {
+	Record   PlayerSeasonRecord `json:"record"`
+	Sequence uint64             `json:"sequence"`
+}
+
+type snapshotSeason struct {
+	Stamp   SeasonStamp                     `json:"stamp"`
+	Players map[string]snapshotSeasonPlayer `json:"players,omitempty"`
+}
+
+type snapshotState struct {
+	Version             int                    `json:"version"`
+	Config              Config                 `json:"config"`
+	Season              uint64                 `json:"season"`
+	Sequence            uint64                 `json:"sequence"`
+	SeasonUpdates       int                    `json:"season_updates"`
+	NextRegistrationSeq uint64                 `json:"next_registration_seq"`
+	CurrentParticipants []string               `json:"current_participants"`
+	Players             []snapshotPlayer       `json:"players"`
+	RetiredCurrent      []snapshotSeasonPlayer `json:"retired_current,omitempty"`
+	Seasons             []snapshotSeason       `json:"seasons"`
+	SealedOrder         []uint64               `json:"sealed_order"`
+	Retired             []uint64               `json:"retired"`
+	Stats               Stats                  `json:"stats"`
+}
+
 func (l *ScoreStreakLedger) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for _, player := range l.players {
+		l.ensureCurrentLocked(player)
+	}
+
+	players := make([]snapshotPlayer, 0, len(l.players))
+	for playerID, player := range l.players {
+		players = append(players, snapshotPlayer{
+			PlayerID: playerID,
+			Sequence: player.sequence,
+			Season:   player.season,
+			Streak:   player.streak,
+			Best:     player.best,
+			Score:    player.score,
+			Wins:     player.wins,
+			Losses:   player.losses,
+			Draws:    player.draws,
+			Updates:  player.updates,
+		})
+	}
+
+	retiredCurrent := make([]snapshotSeasonPlayer, 0, len(l.retiredCurrent))
+	for _, archived := range l.retiredCurrent {
+		retiredCurrent = append(retiredCurrent, snapshotSeasonPlayer{
+			Record:   archived.record,
+			Sequence: archived.sequence,
+		})
+	}
+
+	seasons := make([]snapshotSeason, 0, len(l.seasons))
+	for _, record := range l.seasons {
+		seasonDTO := snapshotSeason{Stamp: record.stamp}
+		if len(record.players) > 0 {
+			seasonDTO.Players = make(map[string]snapshotSeasonPlayer, len(record.players))
+			for playerID, archived := range record.players {
+				seasonDTO.Players[playerID] = snapshotSeasonPlayer{
+					Record:   archived.record,
+					Sequence: archived.sequence,
+				}
+			}
+		}
+		seasons = append(seasons, seasonDTO)
+	}
+
+	participants := make([]string, 0, len(l.participants))
+	for playerID := range l.participants {
+		participants = append(participants, playerID)
+	}
+	sort.Strings(participants)
+
+	stats := l.stats
+	stats.Players = len(l.players)
+	stats.Season = l.season
+	stats.SeasonUpdates = l.updates
+	stats.Sequence = l.sequence
+
+	state := snapshotState{
+		Version:             snapshotVersion,
+		Config:              l.cfg,
+		Season:              l.season,
+		Sequence:            l.sequence,
+		SeasonUpdates:       l.updates,
+		NextRegistrationSeq: l.nextRegSeq,
+		CurrentParticipants: participants,
+		Players:             players,
+		RetiredCurrent:      retiredCurrent,
+		Seasons:             seasons,
+		SealedOrder:         append([]uint64(nil), l.sealedOrder...),
+		Retired:             append([]uint64(nil), l.retired...),
+		Stats:               stats,
+	}
+
+	payload, err := json.Marshal(state)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(payload)
+	envelope := snapshotEnvelope{
+		Format:   snapshotFormat,
+		Version:  snapshotVersion,
+		Checksum: hex.EncodeToString(sum[:]),
+		State:    payload,
+	}
+	return json.Marshal(envelope)
 }
 
-// Restore validates a snapshot in full and only then replaces the ledger
-// state. A nil, truncated, corrupted or internally inconsistent image is
-// rejected with ErrBadSnapshot and leaves the ledger unchanged.
+func decodeSnapshot(data []byte) (*ScoreStreakLedger, error) {
+	if len(data) == 0 {
+		return nil, ErrBadSnapshot
+	}
+
+	var envelope snapshotEnvelope
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return nil, ErrBadSnapshot
+	}
+	if envelope.Format != snapshotFormat || envelope.Version != snapshotVersion ||
+		len(envelope.State) == 0 || len(envelope.Checksum) != 64 {
+		return nil, ErrBadSnapshot
+	}
+
+	sum := sha256.Sum256(envelope.State)
+	expectedChecksum := hex.EncodeToString(sum[:])
+	if subtle.ConstantTimeCompare([]byte(envelope.Checksum), []byte(expectedChecksum)) != 1 {
+		return nil, ErrBadSnapshot
+	}
+
+	var state snapshotState
+	if err := json.Unmarshal(envelope.State, &state); err != nil {
+		return nil, ErrBadSnapshot
+	}
+	return ledgerFromSnapshot(&state)
+}
+
+func ledgerFromSnapshot(state *snapshotState) (*ScoreStreakLedger, error) {
+	if state == nil || state.Version != snapshotVersion || state.Season == 0 {
+		return nil, ErrBadSnapshot
+	}
+	if err := validateStreakConfig(state.Config); err != nil {
+		return nil, ErrBadSnapshot
+	}
+
+	ledger := &ScoreStreakLedger{
+		cfg:          state.Config,
+		season:       state.Season,
+		sequence:     state.Sequence,
+		updates:      state.SeasonUpdates,
+		nextRegSeq:   state.NextRegistrationSeq,
+		players:      make(map[string]*playerRecord, len(state.Players)),
+		seasons:      make(map[uint64]*seasonRecord, len(state.Seasons)),
+		participants: make(map[string]struct{}, len(state.CurrentParticipants)),
+		sealedOrder:  append([]uint64(nil), state.SealedOrder...),
+		retired:      append([]uint64(nil), state.Retired...),
+		stats:        state.Stats,
+	}
+
+	for _, playerID := range state.CurrentParticipants {
+		if !validPlayerID(playerID) {
+			return nil, ErrBadSnapshot
+		}
+		ledger.participants[playerID] = struct{}{}
+	}
+
+	for _, dto := range state.Players {
+		if !validPlayerID(dto.PlayerID) || dto.Season != state.Season {
+			return nil, ErrBadSnapshot
+		}
+		if _, exists := ledger.players[dto.PlayerID]; exists {
+			return nil, ErrBadSnapshot
+		}
+		player := &playerRecord{
+			id:       dto.PlayerID,
+			sequence: dto.Sequence,
+			season:   dto.Season,
+			streak:   dto.Streak,
+			best:     dto.Best,
+			score:    dto.Score,
+			wins:     dto.Wins,
+			losses:   dto.Losses,
+			draws:    dto.Draws,
+			updates:  dto.Updates,
+		}
+		ledger.players[dto.PlayerID] = player
+		if player.updates > 0 {
+			ledger.activeRecords = append(ledger.activeRecords, player)
+		}
+	}
+
+	for _, dto := range state.RetiredCurrent {
+		if dto.Record.Season != state.Season || !validPlayerID(dto.Record.PlayerID) || dto.Sequence == 0 {
+			return nil, ErrBadSnapshot
+		}
+		ledger.retiredCurrent = append(ledger.retiredCurrent, &seasonPlayerRecord{
+			record:   dto.Record,
+			sequence: dto.Sequence,
+		})
+	}
+
+	for _, dto := range state.Seasons {
+		if dto.Stamp.Season == 0 {
+			return nil, ErrBadSnapshot
+		}
+		record := &seasonRecord{stamp: dto.Stamp}
+		if len(dto.Players) > 0 {
+			record.players = make(map[string]*seasonPlayerRecord, len(dto.Players))
+			for playerID, playerDTO := range dto.Players {
+				if playerDTO.Record.PlayerID != playerID || playerDTO.Record.Season != dto.Stamp.Season {
+					return nil, ErrBadSnapshot
+				}
+				record.players[playerID] = &seasonPlayerRecord{
+					record:   playerDTO.Record,
+					sequence: playerDTO.Sequence,
+				}
+			}
+		}
+		if _, exists := ledger.seasons[dto.Stamp.Season]; exists {
+			return nil, ErrBadSnapshot
+		}
+		ledger.seasons[dto.Stamp.Season] = record
+	}
+
+	ledger.current = ledger.seasons[state.Season]
+	if ledger.current == nil {
+		return nil, ErrBadSnapshot
+	}
+	if err := ledger.verifyLocked(); err != nil {
+		return nil, ErrBadSnapshot
+	}
+	return ledger, nil
+}
+
 func (l *ScoreStreakLedger) Restore(data []byte) error {
-	return errNotImplemented
+	candidate, err := decodeSnapshot(data)
+	if err != nil {
+		return err
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.cfg = candidate.cfg
+	l.season = candidate.season
+	l.sequence = candidate.sequence
+	l.updates = candidate.updates
+	l.nextRegSeq = candidate.nextRegSeq
+	l.players = candidate.players
+	l.seasons = candidate.seasons
+	l.current = candidate.current
+	l.activeRecords = candidate.activeRecords
+	l.retiredCurrent = candidate.retiredCurrent
+	l.participants = candidate.participants
+	l.sealedOrder = candidate.sealedOrder
+	l.retired = candidate.retired
+	l.stats = candidate.stats
+	l.stats.Restores++
+	return nil
 }
 
-// normalizeStreakConfig clips a configuration into the documented bounds.
 func normalizeStreakConfig(cfg Config) Config {
 	if cfg.SeasonLength <= 0 {
 		cfg.SeasonLength = DefaultSeasonLength
+	}
+	if cfg.SeasonLength < 2 {
+		cfg.SeasonLength = 2
 	}
 	if cfg.SeasonLength > MaxSeasonLength {
 		cfg.SeasonLength = MaxSeasonLength
@@ -478,6 +1343,9 @@ func normalizeStreakConfig(cfg Config) Config {
 	}
 	if cfg.MaxSeasons <= 0 {
 		cfg.MaxSeasons = DefaultMaxSeasons
+	}
+	if cfg.MaxSeasons < 1 {
+		cfg.MaxSeasons = 1
 	}
 	if cfg.MaxSeasons > MaxSeasonRetention {
 		cfg.MaxSeasons = MaxSeasonRetention
@@ -503,8 +1371,6 @@ func normalizeStreakConfig(cfg Config) Config {
 	return cfg
 }
 
-// validateStreakConfig reports whether a configuration is inside the hard
-// bounds.
 func validateStreakConfig(cfg Config) error {
 	if cfg.SeasonLength < 2 || cfg.SeasonLength > MaxSeasonLength {
 		return ErrBadConfig
