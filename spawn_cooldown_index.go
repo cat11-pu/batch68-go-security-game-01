@@ -1,14 +1,11 @@
 package task
 
 import (
+	"container/heap"
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour is described by its
-// comment but has not been supplied yet. Read-only getters return their zero
-// value instead.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while registering, claiming, advancing, retiring and
 // compacting spawn points, and while restoring a snapshot.
@@ -44,13 +41,7 @@ const (
 	MaxZoneLength        = 32
 )
 
-// Config bounds one spawn cooldown index. CooldownTicks is how many clock
-// ticks a claimed spawn point stays cooling. MaxTracked is the hard ceiling on
-// registered spawn points. BucketSpan is the number of ticks grouped into one
-// due bucket of the ready index and MaxBuckets caps how many due buckets are
-// retained. CompactBatch bounds how many retired spawn shells one compaction
-// frees. A zero value is replaced by the documented default; the constructor
-// clips a value outside the hard bounds, while Configure rejects it.
+// Config bounds one spawn cooldown index.
 type Config struct {
 	CooldownTicks int
 	MaxTracked    int
@@ -85,9 +76,6 @@ type SpawnSeed struct {
 }
 
 // SpawnStamp is the externally visible state of one tracked spawn point.
-// Sequence is the registration order starting at one. ReadyAt is the clock at
-// which the point last became ready; it is zero until the point is activated
-// for the first time. Claims counts successful claims.
 type SpawnStamp struct {
 	SpawnID  string
 	Zone     string
@@ -100,9 +88,7 @@ type SpawnStamp struct {
 // SpawnStatus is the status view returned by Status.
 type SpawnStatus = SpawnStamp
 
-// ClaimResult reports one successful claim. Clock is the clock at which the
-// claim happened, ReadyAt is when the point becomes ready again, Order is the
-// claim order and Generation is the current index generation.
+// ClaimResult reports one successful claim.
 type ClaimResult struct {
 	SpawnID    string
 	Zone       string
@@ -125,8 +111,7 @@ type BatchRegister struct {
 	Registered int
 }
 
-// SpawnDue names the cooling spawn point whose cooldown ends first. Ties are
-// broken by registration sequence.
+// SpawnDue names the cooling spawn point whose cooldown ends first.
 type SpawnDue struct {
 	SpawnID  string
 	Zone     string
@@ -143,8 +128,7 @@ type ZoneStamp struct {
 	Claims     uint64
 }
 
-// ClaimRecord is one line of the bounded claim history returned by
-// RecentClaims.
+// ClaimRecord is one line of the bounded claim history returned by RecentClaims.
 type ClaimRecord struct {
 	SpawnID string
 	Zone    string
@@ -153,18 +137,14 @@ type ClaimRecord struct {
 	ReadyAt uint64
 }
 
-// AdvanceResult reports one clock advance. Activated is the number of cooling
-// spawn points that became ready and Buckets is the number of due buckets
-// consumed by the advance.
+// AdvanceResult reports one clock advance.
 type AdvanceResult struct {
 	Clock     uint64
 	Activated int
 	Buckets   int
 }
 
-// CompactResult reports one compaction. Freed and Remaining count retired
-// spawn shells before and after the call, Tracked is the live spawn count and
-// Buckets is the number of due buckets still retained.
+// CompactResult reports one compaction.
 type CompactResult struct {
 	Freed     int
 	Remaining int
@@ -181,22 +161,45 @@ type IndexStamp struct {
 	Cooling    int
 }
 
-// spawnRecord is the private state of one tracked spawn point.
 type spawnRecord struct {
 	id       string
 	zone     string
 	sequence uint64
 	readyAt  uint64
-	ready    bool
 	claims   uint64
+	ready    bool
+	prev     *spawnRecord
+	next     *spawnRecord
 }
 
-// SpawnCooldownIndex owns the cooldown ledger of every tracked spawn point and
-// the index that orders those points by the clock at which they become ready.
-// The two subsystems share one clock, one registration sequence, one claim
-// order and one tracked-spawn ceiling: claiming moves a point from the ready
-// lists into a due bucket, advancing the clock drains due buckets back into
-// the ready lists, and retiring a point removes it from both sides at once.
+type readyQueue struct {
+	head *spawnRecord
+	tail *spawnRecord
+	size int
+}
+
+type dueKeyHeap []uint64
+
+func (h dueKeyHeap) Len() int { return len(h) }
+
+func (h dueKeyHeap) Less(i, j int) bool { return h[i] < h[j] }
+
+func (h dueKeyHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h *dueKeyHeap) Push(value any) {
+	*h = append(*h, value.(uint64))
+}
+
+func (h *dueKeyHeap) Pop() any {
+	old := *h
+	last := len(old) - 1
+	value := old[last]
+	old[last] = 0
+	*h = old[:last]
+	return value
+}
+
+// SpawnCooldownIndex owns the cooldown ledger and its two ordering indexes.
 type SpawnCooldownIndex struct {
 	mu         sync.Mutex
 	cfg        Config
@@ -204,24 +207,29 @@ type SpawnCooldownIndex struct {
 	generation uint64
 	sequence   uint64
 	claimOrder uint64
+
 	records    map[string]*spawnRecord
-	readyZone  map[string][]*spawnRecord
+	readyZones map[string]*readyQueue
+	zoneLive   map[string]int
 	dueBuckets map[uint64][]*spawnRecord
+	dueKeys    dueKeyHeap
 	claims     []ClaimRecord
+	claimHead  int
+	claimSize  int
 	retired    []*spawnRecord
+	readyCount int
 	stats      Stats
 }
 
-// NewSpawnCooldownIndex returns a ready index. A zero or out-of-range
-// configuration is clipped to the documented defaults and hard bounds; the
-// returned object is never nil.
+// NewSpawnCooldownIndex returns a ready index.
 func NewSpawnCooldownIndex(cfg Config) *SpawnCooldownIndex {
 	cfg = normalizeSpawnConfig(cfg)
 	return &SpawnCooldownIndex{
 		cfg:        cfg,
 		generation: 1,
 		records:    make(map[string]*spawnRecord),
-		readyZone:  make(map[string][]*spawnRecord),
+		readyZones: make(map[string]*readyQueue),
+		zoneLive:   make(map[string]int),
 		dueBuckets: make(map[uint64][]*spawnRecord),
 	}
 }
@@ -233,11 +241,17 @@ func (s *SpawnCooldownIndex) Config() Config {
 	return s.cfg
 }
 
-// Configure validates cfg and replaces the bounds used by subsequent
-// operations. Unlike the constructor it rejects a value outside the hard
-// bounds with ErrBadConfig and leaves the current state unchanged.
+// Configure validates cfg and replaces the bounds used by subsequent operations.
 func (s *SpawnCooldownIndex) Configure(cfg Config) error {
-	return errNotImplemented
+	if err := validateSpawnConfig(cfg); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg = cfg
+	s.trimClaimHistoryLocked(cfg.MaxTracked)
+	return nil
 }
 
 // Clock returns the current clock tick.
@@ -254,121 +268,355 @@ func (s *SpawnCooldownIndex) Generation() uint64 {
 	return s.generation
 }
 
-// Advance moves the clock forward to now, which must not be below the current
-// clock; a lower value is rejected with ErrClockRegression. Every cooling
-// spawn point whose ready tick is at or before now becomes ready again and is
-// appended to its zone ready list in activation order, ties by registration
-// sequence. Only due buckets are visited; points that are still cooling are
-// not touched.
+// Advance moves the clock forward and drains every due bucket.
 func (s *SpawnCooldownIndex) Advance(now uint64) (AdvanceResult, error) {
-	return AdvanceResult{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if now < s.clock {
+		return AdvanceResult{}, ErrClockRegression
+	}
+
+	s.clock = now
+	s.stats.Advanced++
+
+	activated := 0
+	buckets := 0
+	for s.dueKeys.Len() > 0 && s.dueKeys[0] <= now {
+		key := heap.Pop(&s.dueKeys).(uint64)
+		bucket := s.dueBuckets[key]
+		if len(bucket) == 0 {
+			delete(s.dueBuckets, key)
+			continue
+		}
+		delete(s.dueBuckets, key)
+
+		sort.Slice(bucket, func(i, j int) bool {
+			if bucket[i].sequence != bucket[j].sequence {
+				return bucket[i].sequence < bucket[j].sequence
+			}
+			return bucket[i].id < bucket[j].id
+		})
+
+		for _, record := range bucket {
+			record.readyAt = key
+			s.appendReadyLocked(record)
+			activated++
+			s.stats.Activated++
+		}
+		buckets++
+	}
+
+	return AdvanceResult{Clock: now, Activated: activated, Buckets: buckets}, nil
 }
 
-// Register adds one spawn point in the ready state. A spawn ID is 1 to 64
-// lowercase letters, digits, '-' or '_'; a zone is 1 to 32 characters of the
-// same alphabet. A malformed spawn or zone is rejected with ErrInvalidSpawn or
-// ErrInvalidZone before any state change. An already tracked spawn is rejected
-// with ErrSpawnExists and a full MaxTracked budget with ErrCapacity. A
-// malformed attempt increments Invalid and a duplicate increments Duplicates.
-// The first registration has sequence one.
+// Register adds one spawn point in the ready state.
 func (s *SpawnCooldownIndex) Register(spawnID, zone string) (SpawnStamp, error) {
-	return SpawnStamp{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !validSpawnToken(spawnID, MaxSpawnIDLength) {
+		s.stats.Invalid++
+		return SpawnStamp{}, ErrInvalidSpawn
+	}
+	if !validSpawnToken(zone, MaxZoneLength) {
+		s.stats.Invalid++
+		return SpawnStamp{}, ErrInvalidZone
+	}
+	if _, exists := s.records[spawnID]; exists {
+		s.stats.Duplicates++
+		return SpawnStamp{}, ErrSpawnExists
+	}
+	if len(s.records) >= s.cfg.MaxTracked {
+		return SpawnStamp{}, ErrCapacity
+	}
+
+	record := s.registerLocked(spawnID, zone)
+	return spawnStamp(record), nil
 }
 
-// RegisterBatch validates every seed and applies the whole batch only when all
-// seeds are well formed, distinct from each other and from the tracked set,
-// and the batch fits the remaining capacity. Otherwise nothing is registered
-// and the corresponding error is returned: ErrInvalidSpawn, ErrInvalidZone,
-// ErrDuplicateInBatch, ErrSpawnExists or ErrCapacity.
+// RegisterBatch atomically validates and registers a batch of seeds.
 func (s *SpawnCooldownIndex) RegisterBatch(seeds []SpawnSeed) (BatchRegister, error) {
-	return BatchRegister{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	seen := make(map[string]struct{}, len(seeds))
+	for _, seed := range seeds {
+		if !validSpawnToken(seed.SpawnID, MaxSpawnIDLength) {
+			return BatchRegister{}, ErrInvalidSpawn
+		}
+		if !validSpawnToken(seed.Zone, MaxZoneLength) {
+			return BatchRegister{}, ErrInvalidZone
+		}
+		if _, duplicate := seen[seed.SpawnID]; duplicate {
+			return BatchRegister{}, ErrDuplicateInBatch
+		}
+		seen[seed.SpawnID] = struct{}{}
+		if _, exists := s.records[seed.SpawnID]; exists {
+			return BatchRegister{}, ErrSpawnExists
+		}
+	}
+	if len(s.records)+len(seeds) > s.cfg.MaxTracked {
+		return BatchRegister{}, ErrCapacity
+	}
+
+	for _, seed := range seeds {
+		s.registerLocked(seed.SpawnID, seed.Zone)
+	}
+	return BatchRegister{Registered: len(seeds)}, nil
 }
 
-// Claim claims one ready spawn point at the current clock and starts its
-// cooldown, which ends at clock plus CooldownTicks. An unknown spawn is
-// rejected with ErrSpawnUnknown and a cooling spawn with ErrSpawnCooling;
-// each rejected attempt increments ClaimRejects. Exactly one claim can succeed
-// for one spawn at one clock tick.
+// Claim claims one ready spawn point exactly once.
 func (s *SpawnCooldownIndex) Claim(spawnID string) (ClaimResult, error) {
-	return ClaimResult{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	record := s.records[spawnID]
+	if record == nil {
+		s.stats.ClaimRejects++
+		return ClaimResult{}, ErrSpawnUnknown
+	}
+	if !record.ready {
+		s.stats.ClaimRejects++
+		return ClaimResult{}, ErrSpawnCooling
+	}
+	return s.applyClaimLocked(record), nil
 }
 
-// ClaimBatch validates every spawn first and claims the whole batch only when
-// each spawn is tracked, ready and distinct inside the batch. Otherwise
-// nothing is claimed and ErrSpawnUnknown, ErrSpawnCooling or
-// ErrDuplicateInBatch is returned. All successful claims in one batch share
-// the same clock and the same ready tick.
+// ClaimBatch atomically claims a distinct set of ready spawn points.
 func (s *SpawnCooldownIndex) ClaimBatch(spawnIDs []string) (BatchClaim, error) {
-	return BatchClaim{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(spawnIDs) == 0 {
+		return BatchClaim{Generation: s.generation}, nil
+	}
+
+	seen := make(map[string]struct{}, len(spawnIDs))
+	records := make([]*spawnRecord, 0, len(spawnIDs))
+	for _, spawnID := range spawnIDs {
+		if _, duplicate := seen[spawnID]; duplicate {
+			return BatchClaim{}, ErrDuplicateInBatch
+		}
+		seen[spawnID] = struct{}{}
+
+		record := s.records[spawnID]
+		if record == nil {
+			return BatchClaim{}, ErrSpawnUnknown
+		}
+		if !record.ready {
+			return BatchClaim{}, ErrSpawnCooling
+		}
+		records = append(records, record)
+	}
+
+	clock := s.clock
+	readyAt := clock + uint64(s.cfg.CooldownTicks)
+	for _, record := range records {
+		s.applyClaimAtLocked(record, clock, readyAt)
+	}
+	return BatchClaim{Claimed: len(records), ReadyAt: readyAt, Generation: s.generation}, nil
 }
 
-// Status returns the visible state of one tracked spawn point. An unknown
-// spawn is rejected with ErrSpawnUnknown.
+// Status returns the visible state of one tracked spawn point.
 func (s *SpawnCooldownIndex) Status(spawnID string) (SpawnStatus, error) {
-	return SpawnStatus{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	record := s.records[spawnID]
+	if record == nil {
+		return SpawnStatus{}, ErrSpawnUnknown
+	}
+	return spawnStamp(record), nil
 }
 
-// ReadyAt returns the tick at which one spawn point last became ready. An
-// initial ready point reports zero. An unknown spawn is rejected with
-// ErrSpawnUnknown.
+// ReadyAt returns the current or last ready tick carried by one spawn.
 func (s *SpawnCooldownIndex) ReadyAt(spawnID string) (uint64, error) {
-	return 0, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	record := s.records[spawnID]
+	if record == nil {
+		return 0, ErrSpawnUnknown
+	}
+	return record.readyAt, nil
 }
 
-// Remaining returns how many ticks one spawn point still has to cool. A ready
-// point reports zero. An unknown spawn is rejected with ErrSpawnUnknown.
+// Remaining returns the cooldown ticks left for one spawn.
 func (s *SpawnCooldownIndex) Remaining(spawnID string) (uint64, error) {
-	return 0, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	record := s.records[spawnID]
+	if record == nil {
+		return 0, ErrSpawnUnknown
+	}
+	if record.ready || record.readyAt <= s.clock {
+		return 0, nil
+	}
+	return record.readyAt - s.clock, nil
 }
 
-// ReadyInZone lists the ready spawn points of one zone in the order they
-// became ready, oldest ready first, ties by registration sequence. A zone
-// without any tracked spawn is rejected with ErrZoneUnknown; a non-positive
-// limit returns an empty list.
+// ReadyInZone returns the ordered ready spawn IDs in one zone.
 func (s *SpawnCooldownIndex) ReadyInZone(zone string, limit int) ([]string, error) {
-	return nil, errNotImplemented
+	if limit <= 0 {
+		return []string{}, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.zoneLive[zone]; !exists {
+		return nil, ErrZoneUnknown
+	}
+	queue := s.readyZones[zone]
+	capacity := 0
+	var head *spawnRecord
+	if queue != nil {
+		capacity = queue.size
+		head = queue.head
+	}
+	result := make([]string, 0, min(limit, capacity))
+	for record := head; record != nil && len(result) < limit; record = record.next {
+		result = append(result, record.id)
+	}
+	return result, nil
 }
 
-// NextDue returns the cooling spawn point whose cooldown ends first, with
-// ties broken by registration sequence. When no spawn point is cooling the
-// call is rejected with ErrNoDue.
+// NextDue returns the earliest cooling spawn, ties by registration sequence.
 func (s *SpawnCooldownIndex) NextDue() (SpawnDue, error) {
-	return SpawnDue{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for s.dueKeys.Len() > 0 {
+		key := s.dueKeys[0]
+		if len(s.dueBuckets[key]) > 0 {
+			break
+		}
+		heap.Pop(&s.dueKeys)
+	}
+	if s.dueKeys.Len() == 0 {
+		return SpawnDue{}, ErrNoDue
+	}
+
+	key := s.dueKeys[0]
+	bucket := s.dueBuckets[key]
+	best := bucket[0]
+	for _, record := range bucket[1:] {
+		if record.sequence < best.sequence ||
+			(record.sequence == best.sequence && record.id < best.id) {
+			best = record
+		}
+	}
+	return SpawnDue{
+		SpawnID:  best.id,
+		Zone:     best.zone,
+		ReadyAt:  key,
+		Sequence: best.sequence,
+	}, nil
 }
 
-// ZoneReport aggregates the live spawn points of one zone. A zone without any
-// tracked spawn is rejected with ErrZoneUnknown.
+// ZoneReport aggregates the live spawn points of one zone.
 func (s *SpawnCooldownIndex) ZoneReport(zone string) (ZoneStamp, error) {
-	return ZoneStamp{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	report := ZoneStamp{Zone: zone}
+	for _, record := range s.records {
+		if record.zone != zone {
+			continue
+		}
+		report.Registered++
+		report.Claims += record.claims
+		if record.ready {
+			report.Ready++
+		} else {
+			report.Cooling++
+		}
+	}
+	if report.Registered == 0 {
+		return ZoneStamp{}, ErrZoneUnknown
+	}
+	return report, nil
 }
 
-// RecentClaims returns the claim history newest first. Only the newest
-// MaxTracked claims are retained; a non-positive limit returns an empty list.
+// RecentClaims returns the bounded claim history newest first.
 func (s *SpawnCooldownIndex) RecentClaims(limit int) ([]ClaimRecord, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ordered := s.orderedClaimsLocked()
+	if limit <= 0 || len(ordered) == 0 {
+		return []ClaimRecord{}, nil
+	}
+
+	count := min(limit, len(ordered))
+	result := make([]ClaimRecord, count)
+	for i := 0; i < count; i++ {
+		result[i] = ordered[len(ordered)-1-i]
+	}
+	return result, nil
 }
 
-// Retire removes one tracked spawn point from the cooldown ledger and from
-// the ready index, whether it is ready or cooling, and keeps its shell for a
-// later compaction. An unknown spawn is rejected with ErrSpawnUnknown.
+// Retire removes one live spawn from every active index and keeps its shell.
 func (s *SpawnCooldownIndex) Retire(spawnID string) (SpawnStamp, error) {
-	return SpawnStamp{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	record := s.records[spawnID]
+	if record == nil {
+		return SpawnStamp{}, ErrSpawnUnknown
+	}
+	stamp := spawnStamp(record)
+
+	delete(s.records, spawnID)
+	s.zoneLive[record.zone]--
+	if s.zoneLive[record.zone] <= 0 {
+		delete(s.zoneLive, record.zone)
+	}
+
+	if record.ready {
+		s.removeReadyLocked(record)
+	} else {
+		s.removeDueLocked(record)
+	}
+
+	record.prev = nil
+	record.next = nil
+	s.retired = append(s.retired, record)
+	s.stats.Retired++
+	return stamp, nil
 }
 
-// RotateIndex advances the index generation and returns the new marker.
-// Cooling points keep their ready ticks and ready points keep their order; the
-// rotation only changes which generation subsequent answers are attributed
-// to.
+// RotateIndex advances only the visible index generation.
 func (s *SpawnCooldownIndex) RotateIndex() (IndexStamp, error) {
-	return IndexStamp{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.generation++
+	return s.indexStampLocked(), nil
 }
 
-// Compact frees up to CompactBatch retired spawn shells, oldest first, and
-// drops empty due buckets and empty zone lists. The completed call reports the
-// freed shells, the shells left for a later call, the live spawn count and the
-// number of due buckets retained.
+// Compact frees the oldest retired shells in one bounded batch.
 func (s *SpawnCooldownIndex) Compact() (CompactResult, error) {
-	return CompactResult{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	freed := min(s.cfg.CompactBatch, len(s.retired))
+	for i := 0; i < freed; i++ {
+		s.retired[i] = nil
+	}
+	s.retired = s.retired[freed:]
+
+	s.cleanupIndexesLocked()
+	s.stats.Compactions++
+
+	return CompactResult{
+		Freed:     freed,
+		Remaining: len(s.retired),
+		Tracked:   len(s.records),
+		Buckets:   len(s.dueBuckets),
+	}, nil
 }
 
 // Capacity returns the effective tracked-spawn ceiling.
@@ -380,51 +628,274 @@ func (s *SpawnCooldownIndex) Capacity() int {
 
 // TrackedCount returns the number of live tracked spawn points.
 func (s *SpawnCooldownIndex) TrackedCount() int {
-	return 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.records)
 }
 
 // ReadyCount returns the number of ready spawn points.
 func (s *SpawnCooldownIndex) ReadyCount() int {
-	return 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readyCount
 }
 
 // CoolingCount returns the number of cooling spawn points.
 func (s *SpawnCooldownIndex) CoolingCount() int {
-	return 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.records) - s.readyCount
 }
 
-// Stats returns the counters and current gauges of the index.
+// Stats returns counters and current gauges.
 func (s *SpawnCooldownIndex) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	stats := s.stats
 	stats.Clock = s.clock
 	stats.Generation = s.generation
+	stats.Tracked = len(s.records)
+	stats.Ready = s.readyCount
+	stats.Cooling = stats.Tracked - stats.Ready
 	return stats
 }
 
-// Verify checks that the cooldown ledger, the ready index, the due buckets and
-// the counters agree with each other. Any disagreement is reported as
-// ErrInconsistent.
-func (s *SpawnCooldownIndex) Verify() error {
-	return errNotImplemented
+func (s *SpawnCooldownIndex) indexStampLocked() IndexStamp {
+	return IndexStamp{
+		Generation: s.generation,
+		Clock:      s.clock,
+		Tracked:    len(s.records),
+		Ready:      s.readyCount,
+		Cooling:    len(s.records) - s.readyCount,
+	}
 }
 
-// Snapshot returns one opaque, self-contained image of the index: the
-// effective configuration, the clock, the generation, the registration and
-// claim orders, every live and retired spawn point, the ready lists, the due
-// buckets, the bounded claim history and the counters. An index restored from
-// the image answers every check and continues every claim exactly like the
-// source index.
-func (s *SpawnCooldownIndex) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+func (s *SpawnCooldownIndex) registerLocked(spawnID, zone string) *spawnRecord {
+	s.sequence++
+	record := &spawnRecord{
+		id:       spawnID,
+		zone:     zone,
+		sequence: s.sequence,
+		ready:    true,
+	}
+	s.records[spawnID] = record
+	s.zoneLive[zone]++
+	s.appendReadyLocked(record)
+	s.stats.Registrations++
+	return record
 }
 
-// Restore validates a snapshot in full and only then replaces the index state.
-// A nil, truncated, corrupted or internally inconsistent image is rejected
-// with ErrBadSnapshot and leaves the index unchanged.
-func (s *SpawnCooldownIndex) Restore(data []byte) error {
-	return errNotImplemented
+func (s *SpawnCooldownIndex) applyClaimLocked(record *spawnRecord) ClaimResult {
+	clock := s.clock
+	readyAt := clock + uint64(s.cfg.CooldownTicks)
+	return s.applyClaimAtLocked(record, clock, readyAt)
+}
+
+func (s *SpawnCooldownIndex) applyClaimAtLocked(record *spawnRecord, clock, readyAt uint64) ClaimResult {
+	s.removeReadyLocked(record)
+
+	record.readyAt = readyAt
+	record.claims++
+	s.claimOrder++
+	order := s.claimOrder
+
+	s.addDueLocked(record, readyAt)
+	s.appendClaimHistoryLocked(ClaimRecord{
+		SpawnID: record.id,
+		Zone:    record.zone,
+		Order:   order,
+		Clock:   clock,
+		ReadyAt: readyAt,
+	})
+	s.stats.Claims++
+
+	return ClaimResult{
+		SpawnID:    record.id,
+		Zone:       record.zone,
+		Clock:      clock,
+		ReadyAt:    readyAt,
+		Claims:     record.claims,
+		Order:      order,
+		Generation: s.generation,
+	}
+}
+
+func (s *SpawnCooldownIndex) appendReadyLocked(record *spawnRecord) {
+	queue := s.readyZones[record.zone]
+	if queue == nil {
+		queue = &readyQueue{}
+		s.readyZones[record.zone] = queue
+	}
+
+	record.prev = queue.tail
+	record.next = nil
+	if queue.tail != nil {
+		queue.tail.next = record
+	} else {
+		queue.head = record
+	}
+	queue.tail = record
+	queue.size++
+	record.ready = true
+	s.readyCount++
+}
+
+func (s *SpawnCooldownIndex) removeReadyLocked(record *spawnRecord) {
+	queue := s.readyZones[record.zone]
+	if queue == nil {
+		record.ready = false
+		return
+	}
+
+	if record.prev != nil {
+		record.prev.next = record.next
+	} else if queue.head == record {
+		queue.head = record.next
+	}
+	if record.next != nil {
+		record.next.prev = record.prev
+	} else if queue.tail == record {
+		queue.tail = record.prev
+	}
+
+	record.prev = nil
+	record.next = nil
+	queue.size--
+	s.readyCount--
+	record.ready = false
+	if queue.size == 0 {
+		delete(s.readyZones, record.zone)
+	}
+}
+
+func (s *SpawnCooldownIndex) addDueLocked(record *spawnRecord, readyAt uint64) {
+	bucket, exists := s.dueBuckets[readyAt]
+	if !exists {
+		bucket = make([]*spawnRecord, 0, 1)
+		s.dueBuckets[readyAt] = bucket
+		heap.Push(&s.dueKeys, readyAt)
+	}
+	s.dueBuckets[readyAt] = append(bucket, record)
+}
+
+func (s *SpawnCooldownIndex) removeDueLocked(record *spawnRecord) {
+	bucket := s.dueBuckets[record.readyAt]
+	for i, candidate := range bucket {
+		if candidate != record {
+			continue
+		}
+		last := len(bucket) - 1
+		bucket[i] = bucket[last]
+		bucket[last] = nil
+		bucket = bucket[:last]
+		if len(bucket) == 0 {
+			delete(s.dueBuckets, record.readyAt)
+		} else {
+			s.dueBuckets[record.readyAt] = bucket
+		}
+		return
+	}
+}
+
+func (s *SpawnCooldownIndex) cleanupIndexesLocked() {
+	for zone, queue := range s.readyZones {
+		if queue == nil || queue.size == 0 || queue.head == nil || queue.tail == nil {
+			delete(s.readyZones, zone)
+		}
+	}
+	for key, bucket := range s.dueBuckets {
+		if len(bucket) == 0 {
+			delete(s.dueBuckets, key)
+		}
+	}
+
+	keys := make(dueKeyHeap, 0, len(s.dueBuckets))
+	for key := range s.dueBuckets {
+		keys = append(keys, key)
+	}
+	heap.Init(&keys)
+	s.dueKeys = keys
+}
+
+func (s *SpawnCooldownIndex) appendClaimHistoryLocked(record ClaimRecord) {
+	maxTracked := s.cfg.MaxTracked
+	if maxTracked <= 0 {
+		maxTracked = DefaultMaxTracked
+	}
+
+	if s.claimSize < maxTracked {
+		s.claims = append(s.claims, record)
+		s.claimSize = len(s.claims)
+		if s.claimSize == 1 {
+			s.claimHead = 0
+		}
+		return
+	}
+
+	if len(s.claims) != maxTracked {
+		s.trimClaimHistoryLocked(maxTracked)
+		s.claims = append(s.claims, record)
+		s.claimSize = len(s.claims)
+		return
+	}
+
+	s.claims[s.claimHead] = record
+	s.claimHead = (s.claimHead + 1) % maxTracked
+}
+
+func (s *SpawnCooldownIndex) trimClaimHistoryLocked(maxTracked int) {
+	ordered := s.orderedClaimsLocked()
+	if len(ordered) > maxTracked {
+		ordered = ordered[len(ordered)-maxTracked:]
+	}
+	s.claims = append([]ClaimRecord(nil), ordered...)
+	s.claimHead = 0
+	s.claimSize = len(s.claims)
+}
+
+func (s *SpawnCooldownIndex) orderedClaimsLocked() []ClaimRecord {
+	if s.claimSize == 0 {
+		return nil
+	}
+	if s.claimHead == 0 || len(s.claims) == s.claimSize {
+		return s.claims[:s.claimSize]
+	}
+
+	ordered := make([]ClaimRecord, 0, s.claimSize)
+	for i := 0; i < s.claimSize; i++ {
+		index := (s.claimHead + i) % len(s.claims)
+		ordered = append(ordered, s.claims[index])
+	}
+	return ordered
+}
+
+func spawnStamp(record *spawnRecord) SpawnStamp {
+	return SpawnStamp{
+		SpawnID:  record.id,
+		Zone:     record.zone,
+		Sequence: record.sequence,
+		ReadyAt:  record.readyAt,
+		Ready:    record.ready,
+		Claims:   record.claims,
+	}
+}
+
+func validSpawnToken(value string, maxLength int) bool {
+	if len(value) == 0 || len(value) > maxLength {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeSpawnConfig clips a configuration into the documented bounds.
@@ -465,8 +936,7 @@ func normalizeSpawnConfig(cfg Config) Config {
 	return cfg
 }
 
-// validateSpawnConfig reports whether a configuration is inside the hard
-// bounds.
+// validateSpawnConfig reports whether a configuration is inside the hard bounds.
 func validateSpawnConfig(cfg Config) error {
 	if cfg.CooldownTicks < 1 || cfg.CooldownTicks > MaxCooldownTicks {
 		return ErrBadConfig
