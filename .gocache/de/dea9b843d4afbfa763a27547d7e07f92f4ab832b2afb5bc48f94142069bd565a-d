@@ -1,0 +1,5 @@
+# gsb/batch68-go-game-pvp-matchmaking-pool.test
+gc 1 @0.001s 7%: 0.14+0.71+0.073 ms clock, 2.2+0.27/0.63/0+1.1 ms cpu, 3->5->4 MB, 4 MB goal, 0 MB stacks, 0 MB globals, 16 P
+gc 2 @0.008s 3%: 0.009+0.47+0.004 ms clock, 0.15+0.19/0.65/0+0.068 ms cpu, 8->9->7 MB, 9 MB goal, 0 MB stacks, 0 MB globals, 16 P
+gc 3 @0.034s 1%: 0.033+0.94+0.024 ms clock, 0.52+0/1.2/0.090+0.39 ms cpu, 13->14->9 MB, 15 MB goal, 0 MB stacks, 0 MB globals, 16 P
+gc 4 @0.057s 1%: 0.027+1.2+0.29 ms clock, 0.43+0.027/0.73/0+4.7 ms cpu, 17->19->13 MB, 20 MB goal, 0 MB stacks, 0 MB globals, 16 P
