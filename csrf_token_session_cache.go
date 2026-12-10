@@ -1,13 +1,19 @@
 package task
 
 import (
+	"container/heap"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
 	"sync"
+	"unicode"
 )
 
-// errNotImplemented is returned by every operation whose behaviour is
-// described by its comment but is not supplied yet. Pure getters return the
-// current recorded value instead.
+// errNotImplemented is retained as a historical sentinel for the original
+// skeleton. All public operations are implemented below.
 var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while issuing, redeeming, revoking, expiring and sweeping
@@ -50,6 +56,9 @@ const (
 
 	MaxIssueBatch     = 256
 	MaxSessionIDBytes = 64
+
+	snapshotMagic   = "CSRF-TOKEN-SESSION-CACHE"
+	snapshotVersion = 1
 )
 
 // Config bounds one token cache. TokenTTL is the number of logical ticks a
@@ -123,8 +132,9 @@ type TokenStatus struct {
 }
 
 // SessionStamp aggregates the retained tokens of one session. Live counts the
-// tokens that are still redeemable; every other count is the number of
-// retained tokens in that terminal condition.
+// tokens that are still redeemable; every other count is the number of retained
+// tokens in that terminal condition. Issued is the current number of retained
+// shells in the session, equal to the sum of all state buckets.
 type SessionStamp struct {
 	Session string
 	Issued  int
@@ -169,8 +179,13 @@ type Stats struct {
 // tokenEntry is the retained shell of one token. Session order is the token's
 // position in its session; sequence is the cache-wide issue order.
 type tokenEntry struct {
-	grant TokenGrant
-	state TokenState
+	grant    TokenGrant
+	state    TokenState
+	session  *sessionEntry
+	expIdx   int
+	liveIdx  int
+	sweepIdx int
+	tokenIdx int
 }
 
 // sessionEntry groups the retained tokens of one session and keeps the
@@ -178,7 +193,54 @@ type tokenEntry struct {
 type sessionEntry struct {
 	stamp      SessionStamp
 	tokens     []*tokenEntry
+	live       []*tokenEntry
 	lastActive uint64
+}
+
+// tokenHeap is an index-aware min-heap over token entries. The ordering and
+// index bookkeeping are injected so one implementation serves expiry order,
+// cache-wide live sequence order and sweep sequence order.
+type tokenHeap struct {
+	items    []*tokenEntry
+	less     func(a, b *tokenEntry) bool
+	setIndex func(entry *tokenEntry, index int)
+}
+
+func (h tokenHeap) Len() int { return len(h.items) }
+
+func (h tokenHeap) Less(i, j int) bool { return h.less(h.items[i], h.items[j]) }
+
+func (h *tokenHeap) Swap(i, j int) {
+	h.items[i], h.items[j] = h.items[j], h.items[i]
+	h.setIndex(h.items[i], i)
+	h.setIndex(h.items[j], j)
+}
+
+func (h *tokenHeap) Push(value any) {
+	entry := value.(*tokenEntry)
+	h.setIndex(entry, len(h.items))
+	h.items = append(h.items, entry)
+}
+
+func (h *tokenHeap) Pop() any {
+	old := h.items
+	last := len(old) - 1
+	entry := old[last]
+	old[last] = nil
+	h.setIndex(entry, -1)
+	h.items = old[:last]
+	return entry
+}
+
+func expiryHeapLess(a, b *tokenEntry) bool {
+	if a.grant.ExpiresAt != b.grant.ExpiresAt {
+		return a.grant.ExpiresAt < b.grant.ExpiresAt
+	}
+	return a.grant.Sequence < b.grant.Sequence
+}
+
+func sequenceHeapLess(a, b *tokenEntry) bool {
+	return a.grant.Sequence < b.grant.Sequence
 }
 
 // TokenCache owns one token store and the session index over that store.
@@ -189,9 +251,13 @@ type TokenCache struct {
 	mu       sync.Mutex
 	cfg      Config
 	sequence uint64
+	activity uint64
 	tokens   map[string]*tokenEntry
 	order    []*tokenEntry
 	sessions map[string]*sessionEntry
+	expiry   tokenHeap
+	live     tokenHeap
+	sweep    tokenHeap
 	stats    Stats
 }
 
@@ -200,11 +266,27 @@ type TokenCache struct {
 // never nil.
 func NewTokenCache(cfg Config) *TokenCache {
 	cfg = normalizeCacheConfig(cfg)
-	return &TokenCache{
+	cache := &TokenCache{
 		cfg:      cfg,
 		tokens:   make(map[string]*tokenEntry),
 		sessions: make(map[string]*sessionEntry),
 	}
+	cache.expiry = tokenHeap{
+		less:     expiryHeapLess,
+		setIndex: func(entry *tokenEntry, index int) { entry.expIdx = index },
+	}
+	cache.live = tokenHeap{
+		less:     sequenceHeapLess,
+		setIndex: func(entry *tokenEntry, index int) { entry.liveIdx = index },
+	}
+	cache.sweep = tokenHeap{
+		less:     sequenceHeapLess,
+		setIndex: func(entry *tokenEntry, index int) { entry.sweepIdx = index },
+	}
+	heap.Init(&cache.expiry)
+	heap.Init(&cache.live)
+	heap.Init(&cache.sweep)
+	return cache
 }
 
 // Config returns the effective configuration of the cache.
@@ -220,7 +302,19 @@ func (c *TokenCache) Config() Config {
 // count is rejected with ErrBudgetBelowUsage. Retained tokens, sessions, the
 // issue sequence and the counters are kept on success.
 func (c *TokenCache) Configure(cfg Config) error {
-	return errNotImplemented
+	if err := validateConfigBounds(cfg); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stats.Live > cfg.MaxTokens {
+		return ErrBudgetBelowUsage
+	}
+	if cfg.MaxPerSession > cfg.MaxTokens {
+		return ErrBadConfig
+	}
+	c.cfg = cfg
+	return nil
 }
 
 // Issue validates the session identifier and records one token at the logical
@@ -232,7 +326,13 @@ func (c *TokenCache) Configure(cfg Config) error {
 // oldest live token of the cache is evicted. An evicted token stops being
 // redeemable and its shell stays retained until Sweep frees it.
 func (c *TokenCache) Issue(session string, at int64) (TokenGrant, error) {
-	return TokenGrant{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !validSessionID(session) {
+		c.stats.Invalid++
+		return TokenGrant{}, ErrInvalidSession
+	}
+	return c.issueLocked(session, at)
 }
 
 // IssueBatch validates the session identifier and the count before recording
@@ -241,7 +341,25 @@ func (c *TokenCache) Issue(session string, at int64) (TokenGrant, error) {
 // MaxIssueBatch is rejected with ErrInvalidCount. The returned grants are in
 // issue order.
 func (c *TokenCache) IssueBatch(session string, count int, at int64) ([]TokenGrant, error) {
-	return nil, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !validSessionID(session) {
+		c.stats.Invalid++
+		return nil, ErrInvalidSession
+	}
+	if count < 1 || count > MaxIssueBatch {
+		c.stats.Invalid++
+		return nil, ErrInvalidCount
+	}
+	grants := make([]TokenGrant, 0, count)
+	for i := 0; i < count; i++ {
+		grant, err := c.issueLocked(session, at)
+		if err != nil {
+			return nil, err
+		}
+		grants = append(grants, grant)
+	}
+	return grants, nil
 }
 
 // Redeem validates one token and performs exactly one token-store lookup. A
@@ -251,14 +369,64 @@ func (c *TokenCache) IssueBatch(session string, count int, at int64) ([]TokenGra
 // ErrTokenRevoked or ErrTokenEvicted respectively. A live token becomes spent
 // and its grant is returned; it can never be redeemed again.
 func (c *TokenCache) Redeem(token string, at int64) (TokenGrant, error) {
-	return TokenGrant{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !validTokenFormat(token) {
+		c.stats.Invalid++
+		return TokenGrant{}, ErrInvalidToken
+	}
+	c.advanceExpiryLocked(at)
+
+	entry := c.tokens[token]
+	if entry == nil {
+		return TokenGrant{}, ErrTokenUnknown
+	}
+
+	switch entry.state {
+	case TokenSpent:
+		c.stats.Replayed++
+		return TokenGrant{}, ErrTokenSpent
+	case TokenRevoked:
+		return TokenGrant{}, ErrTokenRevoked
+	case TokenExpired:
+		return TokenGrant{}, ErrTokenExpired
+	case TokenEvicted:
+		return TokenGrant{}, ErrTokenEvicted
+	}
+
+	if entry.grant.ExpiresAt <= at {
+		c.terminalizeLocked(entry, TokenExpired)
+		return TokenGrant{}, ErrTokenExpired
+	}
+
+	c.terminalizeLocked(entry, TokenSpent)
+	c.touchSessionLocked(entry.session)
+	return entry.grant, nil
 }
 
 // Peek validates one token and reports its visible state after exactly one
 // token-store lookup. A live token at or past its expiry is reported and
 // recorded as expired. Peeking never spends a token.
 func (c *TokenCache) Peek(token string, at int64) (TokenStatus, error) {
-	return TokenStatus{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !validTokenFormat(token) {
+		c.stats.Invalid++
+		return TokenStatus{}, ErrInvalidToken
+	}
+	c.stats.Peeked++
+	c.advanceExpiryLocked(at)
+
+	entry := c.tokens[token]
+	if entry == nil {
+		return TokenStatus{}, ErrTokenUnknown
+	}
+	if entry.state == TokenLive && entry.grant.ExpiresAt <= at {
+		c.terminalizeLocked(entry, TokenExpired)
+	}
+	return c.statusLocked(entry), nil
 }
 
 // Revoke marks one live token revoked and returns its grant. A token at or
@@ -267,7 +435,37 @@ func (c *TokenCache) Peek(token string, at int64) (TokenStatus, error) {
 // token with ErrTokenEvicted. An unknown token is rejected with
 // ErrTokenUnknown.
 func (c *TokenCache) Revoke(token string, at int64) (TokenGrant, error) {
-	return TokenGrant{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !validTokenFormat(token) {
+		c.stats.Invalid++
+		return TokenGrant{}, ErrInvalidToken
+	}
+	c.advanceExpiryLocked(at)
+
+	entry := c.tokens[token]
+	if entry == nil {
+		return TokenGrant{}, ErrTokenUnknown
+	}
+	switch entry.state {
+	case TokenSpent:
+		return TokenGrant{}, ErrTokenSpent
+	case TokenRevoked:
+		return TokenGrant{}, ErrTokenRevoked
+	case TokenExpired:
+		return TokenGrant{}, ErrTokenExpired
+	case TokenEvicted:
+		return TokenGrant{}, ErrTokenEvicted
+	}
+	if entry.grant.ExpiresAt <= at {
+		c.terminalizeLocked(entry, TokenExpired)
+		return TokenGrant{}, ErrTokenExpired
+	}
+
+	c.terminalizeLocked(entry, TokenRevoked)
+	c.touchSessionLocked(entry.session)
+	return entry.grant, nil
 }
 
 // RevokeSession revokes every live token of one session and reports how many
@@ -275,7 +473,28 @@ func (c *TokenCache) Revoke(token string, at int64) (TokenGrant, error) {
 // untouched. An unknown session is rejected with ErrSessionUnknown; a known
 // session without live tokens revokes zero tokens.
 func (c *TokenCache) RevokeSession(session string, at int64) (int, error) {
-	return 0, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.advanceExpiryLocked(at)
+	sessionEntry := c.sessions[session]
+	if sessionEntry == nil {
+		return 0, ErrSessionUnknown
+	}
+
+	liveEntries := make([]*tokenEntry, len(sessionEntry.live))
+	copy(liveEntries, sessionEntry.live)
+	revoked := 0
+	for _, entry := range liveEntries {
+		if entry.state == TokenLive {
+			c.terminalizeLocked(entry, TokenRevoked)
+			revoked++
+		}
+	}
+	if revoked > 0 {
+		c.touchSessionLocked(sessionEntry)
+	}
+	return revoked, nil
 }
 
 // DropSession removes one session and all of its retained token shells when
@@ -283,7 +502,33 @@ func (c *TokenCache) RevokeSession(session string, at int64) (int, error) {
 // session that still holds a live token is rejected with ErrSessionLive; an
 // unknown session with ErrSessionUnknown.
 func (c *TokenCache) DropSession(session string) (int, error) {
-	return 0, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	sessionEntry := c.sessions[session]
+	if sessionEntry == nil {
+		return 0, ErrSessionUnknown
+	}
+	if sessionEntry.stamp.Live != 0 || len(sessionEntry.live) != 0 {
+		return 0, ErrSessionLive
+	}
+
+	freed := len(sessionEntry.tokens)
+	for _, entry := range sessionEntry.tokens {
+		if entry.sweepIdx >= 0 {
+			heap.Remove(&c.sweep, entry.sweepIdx)
+		}
+		if entry.expIdx >= 0 {
+			heap.Remove(&c.expiry, entry.expIdx)
+		}
+		if entry.liveIdx >= 0 {
+			heap.Remove(&c.live, entry.liveIdx)
+		}
+		delete(c.tokens, entry.grant.Token)
+		entry.session = nil
+	}
+	delete(c.sessions, session)
+	return freed, nil
 }
 
 // SessionTokens lists the retained tokens of one session newest first,
@@ -291,19 +536,79 @@ func (c *TokenCache) DropSession(session string) (int, error) {
 // limit below one returns an empty list; an unknown session is rejected with
 // ErrSessionUnknown.
 func (c *TokenCache) SessionTokens(session string, limit int, at int64) ([]TokenStatus, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return []TokenStatus{}, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.advanceExpiryLocked(at)
+	sessionEntry := c.sessions[session]
+	if sessionEntry == nil {
+		return nil, ErrSessionUnknown
+	}
+
+	entries := make([]*tokenEntry, len(sessionEntry.tokens))
+	copy(entries, sessionEntry.tokens)
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].grant.Sequence > entries[j].grant.Sequence
+	})
+	if limit < len(entries) {
+		entries = entries[:limit]
+	}
+	statuses := make([]TokenStatus, 0, len(entries))
+	for _, entry := range entries {
+		statuses = append(statuses, c.statusLocked(entry))
+	}
+	return statuses, nil
 }
 
 // SessionReport returns the retained-token counters of one session. An unknown
 // session is rejected with ErrSessionUnknown.
 func (c *TokenCache) SessionReport(session string) (SessionStamp, error) {
-	return SessionStamp{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sessionEntry := c.sessions[session]
+	if sessionEntry == nil {
+		return SessionStamp{}, ErrSessionUnknown
+	}
+	return sessionEntry.stamp, nil
 }
 
 // RecentSessions lists session stamps newest activity first. A limit below one
 // returns an empty list.
 func (c *TokenCache) RecentSessions(limit int) ([]SessionStamp, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return []SessionStamp{}, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	type recentSession struct {
+		stamp      SessionStamp
+		lastActive uint64
+	}
+	recent := make([]recentSession, 0, len(c.sessions))
+	for _, sessionEntry := range c.sessions {
+		recent = append(recent, recentSession{
+			stamp:      sessionEntry.stamp,
+			lastActive: sessionEntry.lastActive,
+		})
+	}
+	sort.Slice(recent, func(i, j int) bool {
+		if recent[i].lastActive != recent[j].lastActive {
+			return recent[i].lastActive > recent[j].lastActive
+		}
+		return recent[i].stamp.Session < recent[j].stamp.Session
+	})
+	if limit > len(recent) {
+		limit = len(recent)
+	}
+	stamps := make([]SessionStamp, 0, limit)
+	for i := 0; i < limit; i++ {
+		stamps = append(stamps, recent[i].stamp)
+	}
+	return stamps, nil
 }
 
 // SessionCount returns the number of known sessions, including sessions that
@@ -349,7 +654,21 @@ func (c *TokenCache) Sequence() uint64 {
 // entries are kept even when a session becomes empty. The completed call
 // reports the freed shells, the remaining terminal shells and the live count.
 func (c *TokenCache) Sweep() (SweepResult, error) {
-	return SweepResult{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	freed := 0
+	for freed < c.cfg.SweepBatch && c.sweep.Len() > 0 {
+		entry := heap.Pop(&c.sweep).(*tokenEntry)
+		c.releaseShellLocked(entry)
+		c.stats.Swept++
+		freed++
+	}
+	return SweepResult{
+		Freed:     freed,
+		Remaining: c.sweep.Len(),
+		Live:      c.stats.Live,
+	}, nil
 }
 
 // Stats returns the counters and current gauges of the cache.
@@ -367,7 +686,133 @@ func (c *TokenCache) Stats() Stats {
 // and the counters agree with each other. Any disagreement is reported as
 // ErrInconsistent.
 func (c *TokenCache) Verify() error {
-	return errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.sequence != c.stats.Issued {
+		return ErrInconsistent
+	}
+
+	liveTotal := 0
+	for token, entry := range c.tokens {
+		if entry == nil || entry.grant.Token != token {
+			return ErrInconsistent
+		}
+		if !validTokenFormat(token) {
+			return ErrInconsistent
+		}
+		if entry.session == nil {
+			return ErrInconsistent
+		}
+		sessionEntry := c.sessions[entry.grant.Session]
+		if sessionEntry == nil || sessionEntry != entry.session || sessionEntry.stamp.Session != entry.grant.Session {
+			return ErrInconsistent
+		}
+		switch entry.state {
+		case TokenLive:
+			liveTotal++
+		case TokenSpent, TokenRevoked, TokenExpired, TokenEvicted:
+		default:
+			return ErrInconsistent
+		}
+	}
+	if c.stats.Live != liveTotal {
+		return ErrInconsistent
+	}
+
+	for name, sessionEntry := range c.sessions {
+		if sessionEntry == nil || sessionEntry.stamp.Session != name {
+			return ErrInconsistent
+		}
+		var issued, live, spent, revoked, expired, evicted int
+		seen := make(map[*tokenEntry]struct{}, len(sessionEntry.tokens))
+		for i, entry := range sessionEntry.tokens {
+			if entry == nil || entry.session != sessionEntry || entry.tokenIdx != i {
+				return ErrInconsistent
+			}
+			if _, duplicate := seen[entry]; duplicate {
+				return ErrInconsistent
+			}
+			seen[entry] = struct{}{}
+			issued++
+			switch entry.state {
+			case TokenLive:
+				live++
+			case TokenSpent:
+				spent++
+			case TokenRevoked:
+				revoked++
+			case TokenExpired:
+				expired++
+			case TokenEvicted:
+				evicted++
+			default:
+				return ErrInconsistent
+			}
+		}
+		want := SessionStamp{
+			Session: name,
+			Issued:  issued,
+			Live:    live,
+			Spent:   spent,
+			Revoked: revoked,
+			Expired: expired,
+			Evicted: evicted,
+		}
+		if sessionEntry.stamp != want {
+			return ErrInconsistent
+		}
+		if len(sessionEntry.live) != live {
+			return ErrInconsistent
+		}
+		for i, entry := range sessionEntry.live {
+			if entry.state != TokenLive {
+				return ErrInconsistent
+			}
+			if i > 0 && sessionEntry.live[i-1].grant.Sequence >= entry.grant.Sequence {
+				return ErrInconsistent
+			}
+		}
+	}
+
+	if c.expiry.Len() != liveTotal || c.live.Len() != liveTotal {
+		return ErrInconsistent
+	}
+	terminalTotal := len(c.tokens) - liveTotal
+	if c.sweep.Len() != terminalTotal {
+		return ErrInconsistent
+	}
+	if err := checkTokenHeap(&c.expiry, func(entry *tokenEntry) int { return entry.expIdx }, true); err != nil {
+		return err
+	}
+	if err := checkTokenHeap(&c.live, func(entry *tokenEntry) int { return entry.liveIdx }, true); err != nil {
+		return err
+	}
+	if err := checkTokenHeap(&c.sweep, func(entry *tokenEntry) int { return entry.sweepIdx }, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+func checkTokenHeap(h *tokenHeap, indexOf func(*tokenEntry) int, liveOnly bool) error {
+	for i, entry := range h.items {
+		if entry == nil || indexOf(entry) != i {
+			return ErrInconsistent
+		}
+		if liveOnly && entry.state != TokenLive {
+			return ErrInconsistent
+		}
+		if !liveOnly && entry.state == TokenLive {
+			return ErrInconsistent
+		}
+		if i > 0 {
+			parent := (i - 1) / 2
+			if h.Less(i, parent) {
+				return ErrInconsistent
+			}
+		}
+	}
+	return nil
 }
 
 // Snapshot returns one opaque, self-contained image of the cache: the
@@ -376,14 +821,498 @@ func (c *TokenCache) Verify() error {
 // restored from the image answers every check and continues every issue and
 // redemption exactly like the source cache.
 func (c *TokenCache) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	stats := c.stats
+	stats.Sessions = len(c.sessions)
+	stats.Capacity = c.cfg.MaxTokens
+	stats.Sequence = c.sequence
+	image := snapshotImage{
+		Magic:    snapshotMagic,
+		Version:  snapshotVersion,
+		Config:   c.cfg,
+		Sequence: c.sequence,
+		Activity: c.activity,
+		Stats:    stats,
+		Sessions: make([]snapshotSession, 0, len(c.sessions)),
+		Tokens:   make([]snapshotToken, 0, len(c.tokens)),
+	}
+
+	sessionNames := make([]string, 0, len(c.sessions))
+	for name := range c.sessions {
+		sessionNames = append(sessionNames, name)
+	}
+	sort.Strings(sessionNames)
+	for _, name := range sessionNames {
+		sessionEntry := c.sessions[name]
+		image.Sessions = append(image.Sessions, snapshotSession{
+			Stamp:      sessionEntry.stamp,
+			LastActive: sessionEntry.lastActive,
+		})
+	}
+
+	entries := make([]*tokenEntry, 0, len(c.tokens))
+	for _, entry := range c.tokens {
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].grant.Sequence < entries[j].grant.Sequence
+	})
+	for _, entry := range entries {
+		grant := entry.grant
+		image.Tokens = append(image.Tokens, snapshotToken{
+			Token:     grant.Token,
+			Session:   grant.Session,
+			Sequence:  grant.Sequence,
+			IssuedAt:  grant.IssuedAt,
+			ExpiresAt: grant.ExpiresAt,
+			Evicted:   grant.Evicted,
+			State:     entry.state,
+		})
+	}
+
+	data, err := json.Marshal(&image)
+	if err != nil {
+		return nil, fmt.Errorf("csrf token cache: encode snapshot: %w", err)
+	}
+	return data, nil
 }
 
 // Restore validates a snapshot in full and only then replaces the cache state.
 // A nil, truncated, corrupted or internally inconsistent image is rejected
 // with ErrBadSnapshot and leaves the cache unchanged.
 func (c *TokenCache) Restore(data []byte) error {
-	return errNotImplemented
+	image, err := decodeSnapshotImage(data)
+	if err != nil {
+		return ErrBadSnapshot
+	}
+	restored, err := buildRestoredCache(image)
+	if err != nil {
+		return ErrBadSnapshot
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg = restored.cfg
+	c.sequence = restored.sequence
+	c.activity = restored.activity
+	c.tokens = restored.tokens
+	c.sessions = restored.sessions
+	c.expiry = restored.expiry
+	c.live = restored.live
+	c.sweep = restored.sweep
+	c.stats = restored.stats
+	c.stats.Restores++
+	return nil
+}
+
+type snapshotImage struct {
+	Magic    string            `json:"magic"`
+	Version  int               `json:"version"`
+	Config   Config            `json:"config"`
+	Sequence uint64            `json:"sequence"`
+	Activity uint64            `json:"activity"`
+	Stats    Stats             `json:"stats"`
+	Sessions []snapshotSession `json:"sessions"`
+	Tokens   []snapshotToken   `json:"tokens"`
+}
+
+type snapshotSession struct {
+	Stamp      SessionStamp `json:"stamp"`
+	LastActive uint64       `json:"last_active"`
+}
+
+type snapshotToken struct {
+	Token     string     `json:"token"`
+	Session   string     `json:"session"`
+	Sequence  uint64     `json:"sequence"`
+	IssuedAt  int64      `json:"issued_at"`
+	ExpiresAt int64      `json:"expires_at"`
+	Evicted   int        `json:"evicted"`
+	State     TokenState `json:"state"`
+}
+
+func decodeSnapshotImage(data []byte) (*snapshotImage, error) {
+	if len(data) == 0 {
+		return nil, ErrBadSnapshot
+	}
+	var image snapshotImage
+	if err := json.Unmarshal(data, &image); err != nil {
+		return nil, err
+	}
+	if image.Magic != snapshotMagic || image.Version != snapshotVersion {
+		return nil, ErrBadSnapshot
+	}
+	return &image, nil
+}
+
+func buildRestoredCache(image *snapshotImage) (*TokenCache, error) {
+	if err := validateCacheConfig(image.Config); err != nil {
+		return nil, err
+	}
+	if image.Sequence != image.Stats.Issued {
+		return nil, ErrInconsistent
+	}
+
+	restored := NewTokenCache(image.Config)
+	restored.sequence = image.Sequence
+	restored.activity = image.Activity
+	restored.stats = image.Stats
+
+	sessions := make(map[string]*sessionEntry, len(image.Sessions))
+	for _, record := range image.Sessions {
+		name := record.Stamp.Session
+		if !validSessionID(name) {
+			return nil, ErrInconsistent
+		}
+		if _, exists := sessions[name]; exists {
+			return nil, ErrInconsistent
+		}
+		sessionEntry := &sessionEntry{
+			stamp:      record.Stamp,
+			tokens:     make([]*tokenEntry, 0),
+			live:       make([]*tokenEntry, 0),
+			lastActive: record.LastActive,
+		}
+		sessions[name] = sessionEntry
+		restored.sessions[name] = sessionEntry
+	}
+
+	tokenStore := make(map[string]*tokenEntry, len(image.Tokens))
+	sequences := make(map[uint64]struct{}, len(image.Tokens))
+	entries := make([]*tokenEntry, 0, len(image.Tokens))
+	liveTotal := 0
+
+	for _, record := range image.Tokens {
+		if !validTokenFormat(record.Token) || !validSessionID(record.Session) {
+			return nil, ErrInconsistent
+		}
+		sessionEntry := sessions[record.Session]
+		if sessionEntry == nil {
+			return nil, ErrInconsistent
+		}
+		if _, exists := tokenStore[record.Token]; exists {
+			return nil, ErrInconsistent
+		}
+		if record.Sequence == 0 {
+			return nil, ErrInconsistent
+		}
+		if _, exists := sequences[record.Sequence]; exists {
+			return nil, ErrInconsistent
+		}
+		if record.State < TokenLive || record.State > TokenEvicted {
+			return nil, ErrInconsistent
+		}
+		lifetime := record.ExpiresAt - record.IssuedAt
+		if lifetime < MinTokenTTL || lifetime > MaxTokenTTL {
+			return nil, ErrInconsistent
+		}
+		if record.Evicted < 0 {
+			return nil, ErrInconsistent
+		}
+
+		grant := TokenGrant{
+			Token:     record.Token,
+			Session:   record.Session,
+			Sequence:  record.Sequence,
+			IssuedAt:  record.IssuedAt,
+			ExpiresAt: record.ExpiresAt,
+			Evicted:   record.Evicted,
+		}
+		entry := &tokenEntry{
+			grant:    grant,
+			state:    record.State,
+			session:  sessionEntry,
+			expIdx:   -1,
+			liveIdx:  -1,
+			sweepIdx: -1,
+			tokenIdx: len(sessionEntry.tokens),
+		}
+		sessionEntry.tokens = append(sessionEntry.tokens, entry)
+		if record.State == TokenLive {
+			sessionEntry.live = append(sessionEntry.live, entry)
+			liveTotal++
+		}
+		tokenStore[record.Token] = entry
+		restored.tokens[record.Token] = entry
+		sequences[record.Sequence] = struct{}{}
+		entries = append(entries, entry)
+	}
+
+	for name, sessionEntry := range sessions {
+		var issued, live, spent, revoked, expired, evicted int
+		for _, entry := range sessionEntry.tokens {
+			issued++
+			switch entry.state {
+			case TokenLive:
+				live++
+			case TokenSpent:
+				spent++
+			case TokenRevoked:
+				revoked++
+			case TokenExpired:
+				expired++
+			case TokenEvicted:
+				evicted++
+			}
+		}
+		want := SessionStamp{
+			Session: name,
+			Issued:  issued,
+			Live:    live,
+			Spent:   spent,
+			Revoked: revoked,
+			Expired: expired,
+			Evicted: evicted,
+		}
+		if sessionEntry.stamp != want {
+			return nil, ErrInconsistent
+		}
+	}
+
+	if image.Stats.Live != liveTotal ||
+		image.Stats.Sessions != len(sessions) ||
+		image.Stats.Capacity != image.Config.MaxTokens ||
+		image.Stats.Sequence != image.Sequence {
+		return nil, ErrInconsistent
+	}
+
+	restored.stats.Live = liveTotal
+	restored.stats.Sessions = len(sessions)
+	restored.stats.Capacity = image.Config.MaxTokens
+	restored.stats.Sequence = image.Sequence
+
+	for _, entry := range entries {
+		if entry.state == TokenLive {
+			heap.Push(&restored.expiry, entry)
+			heap.Push(&restored.live, entry)
+		} else {
+			heap.Push(&restored.sweep, entry)
+		}
+	}
+	if err := restored.Verify(); err != nil {
+		return nil, err
+	}
+	return restored, nil
+}
+
+func (c *TokenCache) issueLocked(session string, at int64) (TokenGrant, error) {
+	c.advanceExpiryLocked(at)
+
+	sessionEntry := c.sessions[session]
+	if sessionEntry == nil {
+		sessionEntry = newSessionEntry(session)
+		c.sessions[session] = sessionEntry
+	}
+
+	evicted := 0
+	for sessionEntry.stamp.Live >= c.cfg.MaxPerSession {
+		oldest := sessionEntry.live[0]
+		c.terminalizeLocked(oldest, TokenEvicted)
+		evicted++
+	}
+	for c.stats.Live >= c.cfg.MaxTokens {
+		oldest := c.live.items[0]
+		c.terminalizeLocked(oldest, TokenEvicted)
+		evicted++
+	}
+
+	token, err := generateTokenLocked(c.tokens)
+	if err != nil {
+		return TokenGrant{}, err
+	}
+
+	c.sequence++
+	grant := TokenGrant{
+		Token:     token,
+		Session:   session,
+		Sequence:  c.sequence,
+		IssuedAt:  at,
+		ExpiresAt: at + c.cfg.TokenTTL,
+		Evicted:   evicted,
+	}
+	entry := &tokenEntry{
+		grant:    grant,
+		state:    TokenLive,
+		session:  sessionEntry,
+		expIdx:   -1,
+		liveIdx:  -1,
+		sweepIdx: -1,
+		tokenIdx: len(sessionEntry.tokens),
+	}
+	c.tokens[token] = entry
+	sessionEntry.tokens = append(sessionEntry.tokens, entry)
+	sessionEntry.live = append(sessionEntry.live, entry)
+	sessionEntry.stamp.Issued++
+	sessionEntry.stamp.Live++
+	c.stats.Issued++
+	c.stats.Live++
+	c.touchSessionLocked(sessionEntry)
+
+	heap.Push(&c.expiry, entry)
+	heap.Push(&c.live, entry)
+	return grant, nil
+}
+
+func generateTokenLocked(tokenStore map[string]*tokenEntry) (string, error) {
+	var randomBytes [16]byte
+	var encoded [TokenLength]byte
+	for attempt := 0; attempt < 4; attempt++ {
+		if _, err := rand.Read(randomBytes[:]); err != nil {
+			return "", fmt.Errorf("csrf token cache: generate token: %w", err)
+		}
+		hex.Encode(encoded[:], randomBytes[:])
+		token := string(encoded[:])
+		if _, exists := tokenStore[token]; !exists {
+			return token, nil
+		}
+	}
+	return "", errors.New("csrf token cache: unable to generate unique token")
+}
+
+func (c *TokenCache) terminalizeLocked(entry *tokenEntry, state TokenState) {
+	if entry.state != TokenLive {
+		return
+	}
+	entry.state = state
+	sessionEntry := entry.session
+
+	sessionEntry.stamp.Live--
+	c.stats.Live--
+	switch state {
+	case TokenSpent:
+		sessionEntry.stamp.Spent++
+		c.stats.Redeemed++
+	case TokenRevoked:
+		sessionEntry.stamp.Revoked++
+		c.stats.Revoked++
+	case TokenExpired:
+		sessionEntry.stamp.Expired++
+		c.stats.Expired++
+	case TokenEvicted:
+		sessionEntry.stamp.Evicted++
+		c.stats.Evicted++
+	}
+
+	removeSessionLiveLocked(sessionEntry, entry)
+	if entry.expIdx >= 0 {
+		heap.Remove(&c.expiry, entry.expIdx)
+	}
+	if entry.liveIdx >= 0 {
+		heap.Remove(&c.live, entry.liveIdx)
+	}
+	heap.Push(&c.sweep, entry)
+}
+
+func removeSessionLiveLocked(sessionEntry *sessionEntry, target *tokenEntry) {
+	for i, entry := range sessionEntry.live {
+		if entry != target {
+			continue
+		}
+		copy(sessionEntry.live[i:], sessionEntry.live[i+1:])
+		last := len(sessionEntry.live) - 1
+		sessionEntry.live[last] = nil
+		sessionEntry.live = sessionEntry.live[:last]
+		return
+	}
+}
+
+func (c *TokenCache) releaseShellLocked(entry *tokenEntry) {
+	sessionEntry := entry.session
+	delete(c.tokens, entry.grant.Token)
+	removeSessionTokenLocked(sessionEntry, entry)
+
+	sessionEntry.stamp.Issued--
+	switch entry.state {
+	case TokenSpent:
+		sessionEntry.stamp.Spent--
+	case TokenRevoked:
+		sessionEntry.stamp.Revoked--
+	case TokenExpired:
+		sessionEntry.stamp.Expired--
+	case TokenEvicted:
+		sessionEntry.stamp.Evicted--
+	}
+	entry.session = nil
+}
+
+func removeSessionTokenLocked(sessionEntry *sessionEntry, target *tokenEntry) {
+	index := target.tokenIdx
+	last := len(sessionEntry.tokens) - 1
+	if index < 0 || index > last || sessionEntry.tokens[index] != target {
+		return
+	}
+	if index != last {
+		moved := sessionEntry.tokens[last]
+		sessionEntry.tokens[index] = moved
+		moved.tokenIdx = index
+	}
+	sessionEntry.tokens[last] = nil
+	sessionEntry.tokens = sessionEntry.tokens[:last]
+	target.tokenIdx = -1
+}
+
+func (c *TokenCache) advanceExpiryLocked(at int64) int {
+	expired := 0
+	for c.expiry.Len() > 0 {
+		entry := c.expiry.items[0]
+		if entry.grant.ExpiresAt > at {
+			break
+		}
+		c.terminalizeLocked(entry, TokenExpired)
+		expired++
+	}
+	return expired
+}
+
+func (c *TokenCache) statusLocked(entry *tokenEntry) TokenStatus {
+	return TokenStatus{
+		Token:     entry.grant.Token,
+		Session:   entry.grant.Session,
+		State:     entry.state,
+		Sequence:  entry.grant.Sequence,
+		IssuedAt:  entry.grant.IssuedAt,
+		ExpiresAt: entry.grant.ExpiresAt,
+	}
+}
+
+func (c *TokenCache) touchSessionLocked(sessionEntry *sessionEntry) {
+	c.activity++
+	sessionEntry.lastActive = c.activity
+}
+
+func validSessionID(session string) bool {
+	if len(session) == 0 || len(session) > MaxSessionIDBytes {
+		return false
+	}
+	for _, r := range session {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func newSessionEntry(session string) *sessionEntry {
+	return &sessionEntry{
+		stamp:  SessionStamp{Session: session},
+		tokens: make([]*tokenEntry, 0),
+		live:   make([]*tokenEntry, 0),
+	}
+}
+
+func validTokenFormat(token string) bool {
+	if len(token) != TokenLength {
+		return false
+	}
+	for i := 0; i < TokenLength; i++ {
+		character := token[i]
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeCacheConfig clips a configuration into the documented bounds.
@@ -418,19 +1347,33 @@ func normalizeCacheConfig(cfg Config) Config {
 	return cfg
 }
 
-// validateCacheConfig reports whether a configuration is inside the hard
-// bounds.
-func validateCacheConfig(cfg Config) error {
+// validateConfigBounds reports whether each configuration field is inside its
+// independent hard bound. Cross-field relationships are checked by callers in
+// the required operation-specific order.
+func validateConfigBounds(cfg Config) error {
 	if cfg.TokenTTL < MinTokenTTL || cfg.TokenTTL > MaxTokenTTL {
 		return ErrBadConfig
 	}
 	if cfg.MaxTokens < 1 || cfg.MaxTokens > MaxTotalTokens {
 		return ErrBadConfig
 	}
-	if cfg.MaxPerSession < 1 || cfg.MaxPerSession > MaxPerSessionTokens || cfg.MaxPerSession > cfg.MaxTokens {
+	if cfg.MaxPerSession < 1 || cfg.MaxPerSession > MaxPerSessionTokens {
 		return ErrBadConfig
 	}
 	if cfg.SweepBatch < 1 || cfg.SweepBatch > MaxSweepBatch {
+		return ErrBadConfig
+	}
+	return nil
+}
+
+// validateCacheConfig reports whether a configuration is inside the hard
+// bounds, including the per-session ceiling never exceeding the cache-wide
+// ceiling.
+func validateCacheConfig(cfg Config) error {
+	if err := validateConfigBounds(cfg); err != nil {
+		return err
+	}
+	if cfg.MaxPerSession > cfg.MaxTokens {
 		return ErrBadConfig
 	}
 	return nil
