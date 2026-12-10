@@ -1,17 +1,19 @@
 package task
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/bits"
+	"sort"
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour is described by its
-// comment but has not been supplied yet. Read-only getters return their zero
-// value instead.
-var errNotImplemented = errors.New("not implemented")
-
-// Errors reported while registering achievements, adding progress, claiming
-// rewards, retiring achievements and restoring a snapshot.
 var (
 	ErrInvalidAchievement = errors.New("achievement reward claim: invalid achievement id")
 	ErrInvalidPlayer      = errors.New("achievement reward claim: invalid player id")
@@ -32,7 +34,6 @@ var (
 	ErrInconsistent       = errors.New("achievement reward claim: internal accounting inconsistent")
 )
 
-// Documented bounds and defaults for one reward ledger.
 const (
 	DefaultMaxAchievements = 5000
 	MaxAchievementsLimit   = 200000
@@ -47,12 +48,6 @@ const (
 	MaxIDLength            = 64
 )
 
-// Config bounds one reward ledger. MaxAchievements is the hard ceiling on
-// active achievements and MaxTiers the ceiling on tiers of one achievement.
-// MaxClaims is the ceiling on claim records and MaxPlayers the ceiling on
-// players with progress. CompactBatch bounds how many retired achievement shells
-// one compaction frees. A zero value is replaced by the documented default; the
-// constructor clips a value outside the hard bounds, while Configure rejects it.
 type Config struct {
 	MaxAchievements int
 	MaxTiers        int
@@ -61,7 +56,6 @@ type Config struct {
 	CompactBatch    int
 }
 
-// Stats is a point-in-time counter and gauge view of one reward ledger.
 type Stats struct {
 	AchievementsAdded  uint64
 	AchievementRejects uint64
@@ -78,23 +72,17 @@ type Stats struct {
 	Generation         uint64
 }
 
-// TierSeed is one tier of an achievement ladder. Levels must be 1 to N in
-// order, thresholds strictly increasing and rewards positive.
 type TierSeed struct {
 	Level     int
 	Threshold int64
 	Reward    int64
 }
 
-// AchievementSeed is one achievement submitted to AddAchievement or
-// AddAchievementBatch.
 type AchievementSeed struct {
 	AchievementID string
 	Tiers         []TierSeed
 }
 
-// TierStamp is the externally visible state of one tier. Claims is the number
-// of players that claimed this tier.
 type TierStamp struct {
 	AchievementID string
 	Level         int
@@ -103,8 +91,6 @@ type TierStamp struct {
 	Claims        int
 }
 
-// AchievementStamp aggregates one achievement. Claimed counts all claims and
-// Players counts the distinct players that claimed at least one tier.
 type AchievementStamp struct {
 	AchievementID string
 	Tiers         int
@@ -112,10 +98,6 @@ type AchievementStamp struct {
 	Players       int
 }
 
-// ProgressStamp is the visible progress of one player in one achievement.
-// Reached is the highest tier level whose threshold is at or below Progress,
-// Claimed is the number of tiers already claimed and Claimable is the number of
-// reached tiers that are still unclaimed.
 type ProgressStamp struct {
 	PlayerID      string
 	AchievementID string
@@ -125,15 +107,12 @@ type ProgressStamp struct {
 	Claimable     int
 }
 
-// ClaimSeed is one reward submitted to ClaimRewardBatch.
 type ClaimSeed struct {
 	PlayerID      string
 	AchievementID string
 	Level         int
 }
 
-// ClaimResult reports one successful claim. Claims is the player's total claim
-// count after the call and ClaimOrder is the global claim order.
 type ClaimResult struct {
 	PlayerID      string
 	AchievementID string
@@ -145,19 +124,16 @@ type ClaimResult struct {
 	Generation    uint64
 }
 
-// BatchClaim summarizes one successful ClaimRewardBatch call.
 type BatchClaim struct {
 	Claimed    int
 	Reward     int64
 	Generation uint64
 }
 
-// BatchAchievement summarizes one successful AddAchievementBatch call.
 type BatchAchievement struct {
 	Added int
 }
 
-// ClaimRecord is one line of the bounded claim history returned by RecentClaims.
 type ClaimRecord struct {
 	PlayerID      string
 	AchievementID string
@@ -166,7 +142,6 @@ type ClaimRecord struct {
 	Order         uint64
 }
 
-// PlayerStamp aggregates the reward view of one player.
 type PlayerStamp struct {
 	PlayerID     string
 	Achievements int
@@ -174,16 +149,12 @@ type PlayerStamp struct {
 	Reward       int64
 }
 
-// CompactResult reports one compaction. Freed and Remaining count retired
-// achievement shells before and after the call and Achievements is the active
-// achievement count.
 type CompactResult struct {
 	Freed        int
 	Remaining    int
 	Achievements int
 }
 
-// IndexStamp is the visible marker of one ledger generation.
 type IndexStamp struct {
 	Generation   uint64
 	Achievements int
@@ -191,7 +162,17 @@ type IndexStamp struct {
 	Claims       int
 }
 
-// tierRecord is the private state of one tier.
+type playerAchievementKey struct {
+	playerID      string
+	achievementID string
+}
+
+type claimKey struct {
+	playerID      string
+	achievementID string
+	level         int
+}
+
 type tierRecord struct {
 	level     int
 	threshold int64
@@ -199,23 +180,20 @@ type tierRecord struct {
 	claims    int
 }
 
-// achievementRecord is the private state of one tracked achievement.
 type achievementRecord struct {
 	achievementID string
-	tiers         []*tierRecord
+	tiers         []tierRecord
 	claimed       int
-	claimers      map[string]int
+	playerCount   int
 	retired       bool
 }
 
-// progressRecord is the private progress of one player in one achievement.
 type progressRecord struct {
-	playerID      string
-	achievementID string
-	progress      int64
+	progress    int64
+	reached     int
+	claimedMask uint64
 }
 
-// claimRecord is the private state of one claimed reward.
 type claimRecord struct {
 	playerID      string
 	achievementID string
@@ -224,39 +202,28 @@ type claimRecord struct {
 	order         uint64
 }
 
-// playerRecord is the private reward state of one player.
 type playerRecord struct {
-	playerID    string
-	progress    map[string]*progressRecord
-	claims      map[string]map[int]*claimRecord
-	claimCount  int
-	rewardTotal int64
+	playerID     string
+	achievements int
+	claims       int
+	rewardTotal  int64
 }
 
-// AchievementRewardLedger owns the achievement ladder catalog and the claim
-// ledger of every player. The subsystems share one claim order, one generation,
-// one achievement ceiling, one claim ceiling and one player ceiling: registering
-// an achievement builds its ordered tier index, adding progress resolves the
-// reached tier from that index, claiming marks one reached tier and appends the
-// reward to the player ledger, retiring an achievement removes its ladder from
-// the active catalog while keeping the claims for audit, and compacting frees
-// the retired shells.
 type AchievementRewardLedger struct {
-	mu           sync.Mutex
-	cfg          Config
-	generation   uint64
-	claimOrder   uint64
-	achievements map[string]*achievementRecord
-	players      map[string]*playerRecord
-	claims       map[string]*claimRecord
-	claimHistory []ClaimRecord
-	retired      []*achievementRecord
-	stats        Stats
+	mu                     sync.Mutex
+	cfg                    Config
+	generation             uint64
+	claimOrder             uint64
+	achievements           map[string]*achievementRecord
+	activeAchievementCount int
+	players                map[string]*playerRecord
+	progress               map[playerAchievementKey]*progressRecord
+	claims                 map[claimKey]claimRecord
+	claimHistory           []ClaimRecord
+	retired                []*achievementRecord
+	stats                  Stats
 }
 
-// NewAchievementRewardLedger returns a ready ledger. A zero or out-of-range
-// configuration is clipped to the documented defaults and hard bounds; the
-// returned object is never nil.
 func NewAchievementRewardLedger(cfg Config) *AchievementRewardLedger {
 	cfg = normalizeAchievementConfig(cfg)
 	return &AchievementRewardLedger{
@@ -264,210 +231,1116 @@ func NewAchievementRewardLedger(cfg Config) *AchievementRewardLedger {
 		generation:   1,
 		achievements: make(map[string]*achievementRecord),
 		players:      make(map[string]*playerRecord),
-		claims:       make(map[string]*claimRecord),
+		progress:     make(map[playerAchievementKey]*progressRecord),
+		claims:       make(map[claimKey]claimRecord),
 	}
 }
 
-// Config returns the effective configuration of the ledger.
 func (x *AchievementRewardLedger) Config() Config {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return x.cfg
 }
 
-// Configure validates cfg and replaces the bounds used by subsequent
-// operations. Unlike the constructor it rejects a value outside the hard bounds
-// with ErrBadConfig and leaves the current state unchanged.
 func (x *AchievementRewardLedger) Configure(cfg Config) error {
-	return errNotImplemented
+	if err := validateAchievementConfig(cfg); err != nil {
+		return err
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.cfg = cfg
+	x.trimHistoryLocked()
+	return nil
 }
 
-// Generation returns the current ledger generation.
 func (x *AchievementRewardLedger) Generation() uint64 {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return x.generation
 }
 
-// AddAchievement registers one achievement ladder. An achievement ID is 1 to 64
-// lowercase letters, digits, '-' or '_'; a malformed ID is rejected with
-// ErrInvalidAchievement. The ladder must be non-empty, at most MaxTiers long,
-// use levels 1 to N in order, strictly increasing thresholds and positive
-// rewards; any other shape is rejected with ErrBadTier. A repeated ID is
-// rejected with ErrAchievementExists and a full catalog with ErrCapacity. Every
-// rejected registration increments AchievementRejects.
+func validLedgerID(id string) bool {
+	if len(id) == 0 || len(id) > MaxIDLength {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		switch c := id[i]; {
+		case c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9':
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validateTierRecords(tiers []tierRecord) error {
+	if len(tiers) == 0 {
+		return ErrBadTier
+	}
+	for i, tier := range tiers {
+		if tier.level != i+1 || tier.reward <= 0 {
+			return ErrBadTier
+		}
+		if i > 0 && tier.threshold <= tiers[i-1].threshold {
+			return ErrBadTier
+		}
+	}
+	return nil
+}
+
+func validateTierSeed(seed AchievementSeed, maxTiers int) ([]tierRecord, error) {
+	if !validLedgerID(seed.AchievementID) {
+		return nil, ErrInvalidAchievement
+	}
+	if len(seed.Tiers) == 0 || len(seed.Tiers) > maxTiers {
+		return nil, ErrBadTier
+	}
+	tiers := make([]tierRecord, len(seed.Tiers))
+	for i, tier := range seed.Tiers {
+		tiers[i] = tierRecord{level: tier.Level, threshold: tier.Threshold, reward: tier.Reward}
+	}
+	if err := validateTierRecords(tiers); err != nil {
+		return nil, err
+	}
+	return tiers, nil
+}
+
+func (x *AchievementRewardLedger) activeCountLocked() int {
+	return x.activeAchievementCount
+}
+
+func (x *AchievementRewardLedger) activeAchievementLocked(id string) (*achievementRecord, error) {
+	achievement := x.achievements[id]
+	if achievement == nil || achievement.retired {
+		return nil, ErrAchievementUnknown
+	}
+	return achievement, nil
+}
+
+func achievementStampLocked(achievement *achievementRecord) AchievementStamp {
+	return AchievementStamp{
+		AchievementID: achievement.achievementID,
+		Tiers:         len(achievement.tiers),
+		Claimed:       achievement.claimed,
+		Players:       achievement.playerCount,
+	}
+}
+
+func progressStampLocked(playerID, achievementID string, reached, claimedCount int, progress int64) ProgressStamp {
+	claimable := reached - claimedCount
+	if claimable < 0 {
+		claimable = 0
+	}
+	return ProgressStamp{
+		PlayerID:      playerID,
+		AchievementID: achievementID,
+		Progress:      progress,
+		Reached:       reached,
+		Claimed:       claimedCount,
+		Claimable:     claimable,
+	}
+}
+
+func resolveReachedLevel(tiers []tierRecord, progress int64) int {
+	return sort.Search(len(tiers), func(i int) bool {
+		return tiers[i].threshold > progress
+	})
+}
+
 func (x *AchievementRewardLedger) AddAchievement(seed AchievementSeed) (AchievementStamp, error) {
-	return AchievementStamp{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	stamp, err := x.addAchievementLocked(seed)
+	if err != nil {
+		x.stats.AchievementRejects++
+		return AchievementStamp{}, err
+	}
+	return stamp, nil
 }
 
-// AddAchievementBatch validates every seed and applies the whole batch only when
-// all seeds are well formed, distinct from each other and from the tracked set,
-// and the batch fits the remaining achievement budget. Otherwise nothing is
-// registered and the corresponding error is returned. An empty batch is
-// rejected with ErrEmptyBatch.
+func (x *AchievementRewardLedger) addAchievementLocked(seed AchievementSeed) (AchievementStamp, error) {
+	tiers, err := validateTierSeed(seed, x.cfg.MaxTiers)
+	if err != nil {
+		return AchievementStamp{}, err
+	}
+	if _, exists := x.achievements[seed.AchievementID]; exists {
+		return AchievementStamp{}, ErrAchievementExists
+	}
+	if x.activeCountLocked() >= x.cfg.MaxAchievements {
+		return AchievementStamp{}, ErrCapacity
+	}
+	achievement := &achievementRecord{achievementID: seed.AchievementID, tiers: tiers}
+	x.achievements[achievement.achievementID] = achievement
+	x.activeAchievementCount++
+	x.stats.AchievementsAdded++
+	return achievementStampLocked(achievement), nil
+}
+
 func (x *AchievementRewardLedger) AddAchievementBatch(seeds []AchievementSeed) (BatchAchievement, error) {
-	return BatchAchievement{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if len(seeds) == 0 {
+		return BatchAchievement{}, ErrEmptyBatch
+	}
+
+	type preparedAchievement struct {
+		id    string
+		tiers []tierRecord
+	}
+	prepared := make([]preparedAchievement, 0, len(seeds))
+	seen := make(map[string]struct{}, len(seeds))
+	for _, seed := range seeds {
+		tiers, err := validateTierSeed(seed, x.cfg.MaxTiers)
+		if err != nil {
+			return BatchAchievement{}, err
+		}
+		if _, duplicate := seen[seed.AchievementID]; duplicate {
+			return BatchAchievement{}, ErrDuplicateInBatch
+		}
+		seen[seed.AchievementID] = struct{}{}
+		if _, exists := x.achievements[seed.AchievementID]; exists {
+			return BatchAchievement{}, ErrAchievementExists
+		}
+		prepared = append(prepared, preparedAchievement{id: seed.AchievementID, tiers: tiers})
+	}
+	if x.activeCountLocked()+len(prepared) > x.cfg.MaxAchievements {
+		return BatchAchievement{}, ErrCapacity
+	}
+	for _, item := range prepared {
+		x.achievements[item.id] = &achievementRecord{achievementID: item.id, tiers: item.tiers}
+		x.stats.AchievementsAdded++
+	}
+	x.activeAchievementCount += len(prepared)
+	return BatchAchievement{Added: len(prepared)}, nil
 }
 
-// Status returns the visible state of one active achievement. An unknown or
-// retired achievement is rejected with ErrAchievementUnknown.
 func (x *AchievementRewardLedger) Status(achievementID string) (AchievementStamp, error) {
-	return AchievementStamp{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !validLedgerID(achievementID) {
+		return AchievementStamp{}, ErrInvalidAchievement
+	}
+	achievement, err := x.activeAchievementLocked(achievementID)
+	if err != nil {
+		return AchievementStamp{}, err
+	}
+	return achievementStampLocked(achievement), nil
 }
 
-// TierAt returns one tier of an active achievement. An unknown or retired
-// achievement is rejected with ErrAchievementUnknown and a level outside the
-// ladder with ErrTierUnknown.
 func (x *AchievementRewardLedger) TierAt(achievementID string, level int) (TierStamp, error) {
-	return TierStamp{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !validLedgerID(achievementID) {
+		return TierStamp{}, ErrInvalidAchievement
+	}
+	achievement, err := x.activeAchievementLocked(achievementID)
+	if err != nil {
+		return TierStamp{}, err
+	}
+	if level < 1 || level > len(achievement.tiers) {
+		return TierStamp{}, ErrTierUnknown
+	}
+	tier := achievement.tiers[level-1]
+	return TierStamp{
+		AchievementID: achievement.achievementID, Level: tier.level,
+		Threshold: tier.threshold, Reward: tier.reward, Claims: tier.claims,
+	}, nil
 }
 
-// TiersOf lists the tiers of one active achievement in level order. An unknown
-// or retired achievement is rejected with ErrAchievementUnknown; a non-positive
-// limit returns an empty list.
 func (x *AchievementRewardLedger) TiersOf(achievementID string, limit int) ([]TierStamp, error) {
-	return nil, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !validLedgerID(achievementID) {
+		return []TierStamp{}, ErrInvalidAchievement
+	}
+	achievement, err := x.activeAchievementLocked(achievementID)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		return []TierStamp{}, nil
+	}
+	count := min(limit, len(achievement.tiers))
+	tiers := make([]TierStamp, 0, count)
+	for i := 0; i < count; i++ {
+		tier := achievement.tiers[i]
+		tiers = append(tiers, TierStamp{
+			AchievementID: achievement.achievementID, Level: tier.level,
+			Threshold: tier.threshold, Reward: tier.reward, Claims: tier.claims,
+		})
+	}
+	return tiers, nil
 }
 
-// AddProgress adds a positive amount of progress to one player in one
-// achievement and resolves the reached tier from the tier index. A malformed
-// player is rejected with ErrInvalidPlayer, an unknown or retired achievement
-// with ErrAchievementUnknown, a non-positive delta with ErrInvalidDelta and a
-// new player beyond MaxPlayers with ErrCapacity. Every rejected progress update
-// increments ProgressRejects.
 func (x *AchievementRewardLedger) AddProgress(playerID, achievementID string, delta int64) (ProgressStamp, error) {
-	return ProgressStamp{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	stamp, err := x.addProgressLocked(playerID, achievementID, delta)
+	if err != nil {
+		x.stats.ProgressRejects++
+		return ProgressStamp{}, err
+	}
+	return stamp, nil
 }
 
-// ProgressOf returns the visible progress of one player in one achievement. An
-// unknown or retired achievement is rejected with ErrAchievementUnknown and an
-// unknown player with ErrPlayerUnknown.
+func (x *AchievementRewardLedger) addProgressLocked(playerID, achievementID string, delta int64) (ProgressStamp, error) {
+	if !validLedgerID(playerID) {
+		return ProgressStamp{}, ErrInvalidPlayer
+	}
+	if !validLedgerID(achievementID) {
+		return ProgressStamp{}, ErrInvalidAchievement
+	}
+	achievement, err := x.activeAchievementLocked(achievementID)
+	if err != nil {
+		return ProgressStamp{}, err
+	}
+	if delta <= 0 {
+		return ProgressStamp{}, ErrInvalidDelta
+	}
+	player := x.players[playerID]
+	if player == nil {
+		if len(x.players) >= x.cfg.MaxPlayers {
+			return ProgressStamp{}, ErrCapacity
+		}
+		player = &playerRecord{playerID: playerID}
+		x.players[playerID] = player
+	}
+	key := playerAchievementKey{playerID: playerID, achievementID: achievementID}
+	state := x.progress[key]
+	if state == nil {
+		state = &progressRecord{}
+		x.progress[key] = state
+		player.achievements++
+	}
+	if delta > math.MaxInt64-state.progress {
+		return ProgressStamp{}, ErrInvalidDelta
+	}
+	state.progress += delta
+	state.reached = resolveReachedLevel(achievement.tiers, state.progress)
+	x.stats.ProgressAdded++
+	return progressStampLocked(playerID, achievementID, state.reached, bits.OnesCount64(state.claimedMask), state.progress), nil
+}
+
 func (x *AchievementRewardLedger) ProgressOf(playerID, achievementID string) (ProgressStamp, error) {
-	return ProgressStamp{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !validLedgerID(playerID) {
+		return ProgressStamp{}, ErrInvalidPlayer
+	}
+	if !validLedgerID(achievementID) {
+		return ProgressStamp{}, ErrInvalidAchievement
+	}
+	if _, err := x.activeAchievementLocked(achievementID); err != nil {
+		return ProgressStamp{}, err
+	}
+	if x.players[playerID] == nil {
+		return ProgressStamp{}, ErrPlayerUnknown
+	}
+	state := x.progress[playerAchievementKey{playerID: playerID, achievementID: achievementID}]
+	if state == nil {
+		return progressStampLocked(playerID, achievementID, 0, 0, 0), nil
+	}
+	return progressStampLocked(playerID, achievementID, state.reached, bits.OnesCount64(state.claimedMask), state.progress), nil
 }
 
-// ClaimableTiers lists the reached but unclaimed tiers of one player in one
-// achievement in level order. An unknown or retired achievement is rejected with
-// ErrAchievementUnknown, an unknown player with ErrPlayerUnknown; a non-positive
-// limit returns an empty list.
 func (x *AchievementRewardLedger) ClaimableTiers(playerID, achievementID string, limit int) ([]TierStamp, error) {
-	return nil, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !validLedgerID(playerID) {
+		return []TierStamp{}, ErrInvalidPlayer
+	}
+	if !validLedgerID(achievementID) {
+		return []TierStamp{}, ErrInvalidAchievement
+	}
+	achievement, err := x.activeAchievementLocked(achievementID)
+	if err != nil {
+		return nil, err
+	}
+	if x.players[playerID] == nil {
+		return nil, ErrPlayerUnknown
+	}
+	if limit <= 0 {
+		return []TierStamp{}, nil
+	}
+
+	var reached int
+	var claimedMask uint64
+	if state := x.progress[playerAchievementKey{playerID: playerID, achievementID: achievementID}]; state != nil {
+		reached = state.reached
+		claimedMask = state.claimedMask
+	}
+	reached = min(reached, len(achievement.tiers))
+	var reachedMask uint64
+	if reached >= MaxTiersLimit {
+		reachedMask = math.MaxUint64
+	} else {
+		reachedMask = uint64(1)<<uint(reached) - 1
+	}
+	candidateMask := reachedMask &^ claimedMask
+	tiers := make([]TierStamp, 0, min(limit, reached))
+	for candidateMask != 0 && len(tiers) < limit {
+		lowBit := candidateMask &^ (candidateMask - 1)
+		level := bits.TrailingZeros64(lowBit) + 1
+		if level > len(achievement.tiers) {
+			break
+		}
+		tier := achievement.tiers[level-1]
+		tiers = append(tiers, TierStamp{
+			AchievementID: achievement.achievementID, Level: tier.level,
+			Threshold: tier.threshold, Reward: tier.reward, Claims: tier.claims,
+		})
+		candidateMask &^= lowBit
+	}
+	return tiers, nil
 }
 
-// ClaimReward claims one reached tier of one player. An unknown or retired
-// achievement is rejected with ErrAchievementUnknown, a level outside the ladder
-// with ErrTierUnknown, progress below the tier threshold with ErrTierLocked, a
-// repeated claim with ErrAlreadyClaimed and a full claim budget with
-// ErrCapacity. Every rejected claim attempt increments ClaimRejects. Exactly one
-// claim can succeed for one player and one tier at one time.
+type claimDecision struct {
+	key         claimKey
+	paKey       playerAchievementKey
+	achievement *achievementRecord
+	tier        *tierRecord
+	player      *playerRecord
+	state       *progressRecord
+	progress    int64
+}
+
+func (x *AchievementRewardLedger) resolveClaimLocked(playerID, achievementID string, level int) (claimDecision, error) {
+	if !validLedgerID(playerID) {
+		return claimDecision{}, ErrInvalidPlayer
+	}
+	if !validLedgerID(achievementID) {
+		return claimDecision{}, ErrInvalidAchievement
+	}
+	achievement, err := x.activeAchievementLocked(achievementID)
+	if err != nil {
+		return claimDecision{}, err
+	}
+	if level < 1 || level > len(achievement.tiers) {
+		return claimDecision{}, ErrTierUnknown
+	}
+	player := x.players[playerID]
+	if player == nil {
+		return claimDecision{}, ErrPlayerUnknown
+	}
+	key := claimKey{playerID: playerID, achievementID: achievementID, level: level}
+	if _, claimed := x.claims[key]; claimed {
+		return claimDecision{}, ErrAlreadyClaimed
+	}
+	paKey := playerAchievementKey{playerID: playerID, achievementID: achievementID}
+	state := x.progress[paKey]
+	progress := int64(0)
+	if state != nil {
+		progress = state.progress
+	}
+	tier := &achievement.tiers[level-1]
+	if progress < tier.threshold {
+		return claimDecision{}, ErrTierLocked
+	}
+	if len(x.claims) >= x.cfg.MaxClaims {
+		return claimDecision{}, ErrCapacity
+	}
+	return claimDecision{
+		key: key, paKey: paKey, achievement: achievement, tier: tier,
+		player: player, state: state, progress: progress,
+	}, nil
+}
+
+func (x *AchievementRewardLedger) applyClaimLocked(decision claimDecision) ClaimResult {
+	x.claimOrder++
+	order := x.claimOrder
+	x.claims[decision.key] = claimRecord{
+		playerID: decision.key.playerID, achievementID: decision.key.achievementID,
+		level: decision.key.level, reward: decision.tier.reward, order: order,
+	}
+	state := decision.state
+	if state == nil {
+		state = &progressRecord{progress: decision.progress, reached: decision.key.level}
+		x.progress[decision.paKey] = state
+	}
+	bit := uint64(1) << uint(decision.key.level-1)
+	if state.claimedMask&bit == 0 {
+		if state.claimedMask == 0 {
+			decision.achievement.playerCount++
+		}
+		state.claimedMask |= bit
+	}
+	decision.tier.claims++
+	decision.achievement.claimed++
+	decision.player.claims++
+	decision.player.rewardTotal += decision.tier.reward
+	x.appendHistoryLocked(ClaimRecord{
+		PlayerID: decision.key.playerID, AchievementID: decision.key.achievementID,
+		Level: decision.key.level, Reward: decision.tier.reward, Order: order,
+	})
+	x.stats.Claimed++
+	return ClaimResult{
+		PlayerID: decision.key.playerID, AchievementID: decision.key.achievementID,
+		Level: decision.key.level, Reward: decision.tier.reward, Progress: state.progress,
+		ClaimOrder: order, Claims: decision.player.claims, Generation: x.generation,
+	}
+}
+
 func (x *AchievementRewardLedger) ClaimReward(playerID, achievementID string, level int) (ClaimResult, error) {
-	return ClaimResult{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	decision, err := x.resolveClaimLocked(playerID, achievementID, level)
+	if err != nil {
+		x.stats.ClaimRejects++
+		return ClaimResult{}, err
+	}
+	return x.applyClaimLocked(decision), nil
 }
 
-// ClaimRewardBatch validates every claim first and applies the whole batch only
-// when each player is tracked, each achievement active, each tier reached and
-// unclaimed, the batch is distinct and the batch fits the remaining claim
-// budget. Otherwise nothing is claimed and the corresponding error is returned.
-// An empty batch is rejected with ErrEmptyBatch.
 func (x *AchievementRewardLedger) ClaimRewardBatch(seeds []ClaimSeed) (BatchClaim, error) {
-	return BatchClaim{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if len(seeds) == 0 {
+		return BatchClaim{}, ErrEmptyBatch
+	}
+	decisions := make([]claimDecision, 0, len(seeds))
+	seen := make(map[claimKey]struct{}, len(seeds))
+	for _, seed := range seeds {
+		decision, err := x.resolveClaimLocked(seed.PlayerID, seed.AchievementID, seed.Level)
+		if err != nil {
+			return BatchClaim{}, err
+		}
+		if _, duplicate := seen[decision.key]; duplicate {
+			return BatchClaim{}, ErrDuplicateInBatch
+		}
+		seen[decision.key] = struct{}{}
+		decisions = append(decisions, decision)
+	}
+	if len(x.claims)+len(decisions) > x.cfg.MaxClaims {
+		return BatchClaim{}, ErrCapacity
+	}
+	result := BatchClaim{Claimed: len(decisions), Generation: x.generation}
+	for _, decision := range decisions {
+		claim := x.applyClaimLocked(decision)
+		result.Reward += claim.Reward
+	}
+	return result, nil
 }
 
-// ClaimOf returns one claim record. An unknown or retired achievement is
-// rejected with ErrAchievementUnknown and an unclaimed tier with ErrClaimUnknown.
 func (x *AchievementRewardLedger) ClaimOf(playerID, achievementID string, level int) (ClaimRecord, error) {
-	return ClaimRecord{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !validLedgerID(playerID) {
+		return ClaimRecord{}, ErrInvalidPlayer
+	}
+	if !validLedgerID(achievementID) {
+		return ClaimRecord{}, ErrInvalidAchievement
+	}
+	achievement := x.achievements[achievementID]
+	if achievement == nil || achievement.retired {
+		return ClaimRecord{}, ErrAchievementUnknown
+	}
+	record, ok := x.claims[claimKey{playerID: playerID, achievementID: achievementID, level: level}]
+	if !ok {
+		return ClaimRecord{}, ErrClaimUnknown
+	}
+	return ClaimRecord{
+		PlayerID: record.playerID, AchievementID: record.achievementID,
+		Level: record.level, Reward: record.reward, Order: record.order,
+	}, nil
 }
 
-// RecentClaims returns the claim history newest first. Only the newest
-// MaxClaims claims are retained; a non-positive limit returns an empty list.
+func (x *AchievementRewardLedger) appendHistoryLocked(record ClaimRecord) {
+	x.claimHistory = append(x.claimHistory, record)
+	x.trimHistoryLocked()
+}
+
+func (x *AchievementRewardLedger) trimHistoryLocked() {
+	maxRecords := x.cfg.MaxClaims
+	if maxRecords <= 0 {
+		maxRecords = DefaultMaxClaims
+	}
+	if len(x.claimHistory) <= maxRecords {
+		return
+	}
+	trimmed := make([]ClaimRecord, maxRecords)
+	copy(trimmed, x.claimHistory[len(x.claimHistory)-maxRecords:])
+	x.claimHistory = trimmed
+}
+
 func (x *AchievementRewardLedger) RecentClaims(limit int) ([]ClaimRecord, error) {
-	return nil, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if limit <= 0 || len(x.claimHistory) == 0 {
+		return []ClaimRecord{}, nil
+	}
+	count := min(limit, len(x.claimHistory))
+	records := make([]ClaimRecord, 0, count)
+	for i := len(x.claimHistory) - 1; i >= 0 && len(records) < count; i-- {
+		records = append(records, x.claimHistory[i])
+	}
+	return records, nil
 }
 
-// PlayerReport aggregates the reward view of one player. An unknown player is
-// rejected with ErrPlayerUnknown.
 func (x *AchievementRewardLedger) PlayerReport(playerID string) (PlayerStamp, error) {
-	return PlayerStamp{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !validLedgerID(playerID) {
+		return PlayerStamp{}, ErrInvalidPlayer
+	}
+	player := x.players[playerID]
+	if player == nil {
+		return PlayerStamp{}, ErrPlayerUnknown
+	}
+	return PlayerStamp{
+		PlayerID: player.playerID, Achievements: player.achievements,
+		Claims: player.claims, Reward: player.rewardTotal,
+	}, nil
 }
 
-// RetireAchievement removes one achievement from the active catalog while
-// keeping its claims and player progress for audit, and keeps its shell for a
-// later compaction. An unknown achievement is rejected with
-// ErrAchievementUnknown.
 func (x *AchievementRewardLedger) RetireAchievement(achievementID string) (AchievementStamp, error) {
-	return AchievementStamp{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !validLedgerID(achievementID) {
+		return AchievementStamp{}, ErrInvalidAchievement
+	}
+	achievement := x.achievements[achievementID]
+	if achievement == nil || achievement.retired {
+		return AchievementStamp{}, ErrAchievementUnknown
+	}
+	achievement.retired = true
+	x.retired = append(x.retired, achievement)
+	x.activeAchievementCount--
+	x.stats.Retires++
+	return achievementStampLocked(achievement), nil
 }
 
-// RotateIndex advances the ledger generation and returns the new marker. Claim
-// order, tier ladders and player progress are unchanged; the rotation only
-// changes which generation subsequent answers are attributed to.
 func (x *AchievementRewardLedger) RotateIndex() (IndexStamp, error) {
-	return IndexStamp{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.generation++
+	return x.indexStampLocked(), nil
 }
 
-// Compact frees up to CompactBatch retired achievement shells, oldest first.
-// The completed call reports the freed shells, the shells left for a later call
-// and the active achievement count.
+func (x *AchievementRewardLedger) indexStampLocked() IndexStamp {
+	return IndexStamp{
+		Generation:   x.generation,
+		Achievements: x.activeCountLocked(),
+		Players:      len(x.players),
+		Claims:       len(x.claims),
+	}
+}
+
 func (x *AchievementRewardLedger) Compact() (CompactResult, error) {
-	return CompactResult{}, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	freed := min(x.cfg.CompactBatch, len(x.retired))
+	for i := 0; i < freed; i++ {
+		shell := x.retired[i]
+		delete(x.achievements, shell.achievementID)
+		x.retired[i] = nil
+	}
+	x.retired = x.retired[freed:]
+	if len(x.retired) == 0 {
+		x.retired = nil
+	}
+	x.stats.Compactions++
+	return CompactResult{Freed: freed, Remaining: len(x.retired), Achievements: x.activeCountLocked()}, nil
 }
 
-// Capacity returns the effective active-achievement ceiling.
 func (x *AchievementRewardLedger) Capacity() int {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return x.cfg.MaxAchievements
 }
 
-// AchievementCount returns the number of active achievements.
 func (x *AchievementRewardLedger) AchievementCount() int {
-	return 0
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.activeCountLocked()
 }
 
-// PlayerCount returns the number of tracked players.
 func (x *AchievementRewardLedger) PlayerCount() int {
-	return 0
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return len(x.players)
 }
 
-// ClaimCount returns the number of claim records.
 func (x *AchievementRewardLedger) ClaimCount() int {
-	return 0
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return len(x.claims)
 }
 
-// Stats returns the counters and current gauges of the ledger.
 func (x *AchievementRewardLedger) Stats() Stats {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	stats := x.stats
 	stats.Generation = x.generation
+	stats.Achievements = x.activeCountLocked()
+	stats.Players = len(x.players)
+	stats.Claims = len(x.claims)
 	return stats
 }
 
-// Verify checks that the achievement catalog, the player progress, the claim
-// ledger and the counters agree with each other. Any disagreement is reported
-// as ErrInconsistent.
+func inconsistent(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInconsistent, fmt.Sprintf(format, args...))
+}
+
 func (x *AchievementRewardLedger) Verify() error {
-	return errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.verifyLocked()
 }
 
-// Snapshot returns one opaque, self-contained image of the ledger: the effective
-// configuration, the generation, the claim order, every active and retired
-// achievement, every player progress record, the claim ledger, the bounded claim
-// history and the counters. A ledger restored from the image answers every check
-// and continues every claim exactly like the source ledger.
+func (x *AchievementRewardLedger) verifyLocked() error {
+	if err := validateAchievementConfig(x.cfg); err != nil {
+		return inconsistent("invalid effective config")
+	}
+	if x.generation == 0 {
+		return inconsistent("generation must start at one")
+	}
+	activeCatalogCount := 0
+	for _, achievement := range x.achievements {
+		if achievement != nil && !achievement.retired {
+			activeCatalogCount++
+		}
+	}
+	if x.activeAchievementCount != activeCatalogCount {
+		return inconsistent("active achievement gauge mismatch")
+	}
+	if x.claimOrder != uint64(len(x.claims)) {
+		return inconsistent("claim order %d does not match %d claims", x.claimOrder, len(x.claims))
+	}
+
+	orderSeen := make(map[uint64]struct{}, len(x.claims))
+	playerClaims := make(map[string]int)
+	playerRewards := make(map[string]int64)
+	achievementClaims := make(map[string]int)
+	achievementPlayers := make(map[string]map[string]struct{})
+	tierClaims := make(map[string]map[int]int)
+
+	for key, record := range x.claims {
+		if record.playerID != key.playerID || record.achievementID != key.achievementID || record.level != key.level {
+			return inconsistent("claim map key/record mismatch")
+		}
+		if record.order == 0 || record.order > x.claimOrder {
+			return inconsistent("claim order out of range")
+		}
+		if _, duplicate := orderSeen[record.order]; duplicate {
+			return inconsistent("duplicate claim order %d", record.order)
+		}
+		orderSeen[record.order] = struct{}{}
+		if x.players[key.playerID] == nil {
+			return inconsistent("claim for unknown player %q", key.playerID)
+		}
+		playerClaims[key.playerID]++
+		playerRewards[key.playerID] += record.reward
+		achievementClaims[key.achievementID]++
+		if achievementPlayers[key.achievementID] == nil {
+			achievementPlayers[key.achievementID] = make(map[string]struct{})
+		}
+		achievementPlayers[key.achievementID][key.playerID] = struct{}{}
+		if tierClaims[key.achievementID] == nil {
+			tierClaims[key.achievementID] = make(map[int]int)
+		}
+		tierClaims[key.achievementID][key.level]++
+		if achievement, ok := x.achievements[key.achievementID]; ok {
+			if key.level < 1 || key.level > len(achievement.tiers) {
+				return inconsistent("claim references unknown tier")
+			}
+			if achievement.tiers[key.level-1].reward != record.reward {
+				return inconsistent("claim reward does not match tier reward")
+			}
+		}
+	}
+
+	for playerID, player := range x.players {
+		if player == nil || player.playerID != playerID {
+			return inconsistent("player map key/record mismatch")
+		}
+		if player.claims != playerClaims[playerID] {
+			return inconsistent("player claim count mismatch for %q", playerID)
+		}
+		if player.rewardTotal != playerRewards[playerID] {
+			return inconsistent("player reward total mismatch for %q", playerID)
+		}
+	}
+
+	progressPlayers := make(map[string]int)
+	for key, state := range x.progress {
+		if state == nil {
+			return inconsistent("nil progress state")
+		}
+		if x.players[key.playerID] == nil {
+			return inconsistent("progress for unknown player %q", key.playerID)
+		}
+		progressPlayers[key.playerID]++
+		achievement, exists := x.achievements[key.achievementID]
+		if !exists {
+			continue
+		}
+		if state.reached < 0 || state.reached > len(achievement.tiers) {
+			return inconsistent("reached tier out of range")
+		}
+		if state.reached > 0 && state.progress < achievement.tiers[state.reached-1].threshold {
+			return inconsistent("reached frontier below its threshold")
+		}
+		if state.reached < len(achievement.tiers) && state.progress >= achievement.tiers[state.reached].threshold {
+			return inconsistent("reached frontier skipped a tier")
+		}
+		expectedMask := uint64(0)
+		for level := 1; level <= len(achievement.tiers); level++ {
+			if _, claimed := x.claims[claimKey{playerID: key.playerID, achievementID: key.achievementID, level: level}]; claimed {
+				expectedMask |= uint64(1) << uint(level-1)
+			}
+		}
+		if state.claimedMask != expectedMask {
+			return inconsistent("claimed mask mismatch for %q/%q", key.playerID, key.achievementID)
+		}
+	}
+	for playerID, player := range x.players {
+		if player.achievements != progressPlayers[playerID] {
+			return inconsistent("player achievement index mismatch for %q", playerID)
+		}
+	}
+
+	for achievementID, achievement := range x.achievements {
+		if achievement == nil || achievement.achievementID != achievementID {
+			return inconsistent("achievement map key/record mismatch")
+		}
+		if err := validateTierRecords(achievement.tiers); err != nil {
+			return inconsistent("invalid tier ladder in catalog")
+		}
+		if achievement.claimed != achievementClaims[achievementID] {
+			return inconsistent("achievement claim count mismatch for %q", achievementID)
+		}
+		if achievement.playerCount != len(achievementPlayers[achievementID]) {
+			return inconsistent("achievement player count mismatch for %q", achievementID)
+		}
+		for i, tier := range achievement.tiers {
+			if tier.level != i+1 {
+				return inconsistent("tier level order mismatch")
+			}
+			if tier.claims != tierClaims[achievementID][tier.level] {
+				return inconsistent("tier claim count mismatch for %q/%d", achievementID, tier.level)
+			}
+		}
+	}
+
+	retiredOccurrences := make(map[string]int)
+	for _, shell := range x.retired {
+		if shell == nil {
+			return inconsistent("nil retired shell")
+		}
+		achievement := x.achievements[shell.achievementID]
+		if achievement != shell || !shell.retired {
+			return inconsistent("retired queue points outside retired catalog")
+		}
+		retiredOccurrences[shell.achievementID]++
+	}
+	for achievementID, achievement := range x.achievements {
+		count := retiredOccurrences[achievementID]
+		if achievement.retired && count != 1 {
+			return inconsistent("retired queue membership mismatch for %q", achievementID)
+		}
+		if !achievement.retired && count != 0 {
+			return inconsistent("active achievement in retired queue")
+		}
+	}
+	for _, historyRecord := range x.claimHistory {
+		record, ok := x.claims[claimKey{
+			playerID: historyRecord.PlayerID, achievementID: historyRecord.AchievementID, level: historyRecord.Level,
+		}]
+		if !ok || record.order != historyRecord.Order || record.reward != historyRecord.Reward {
+			return inconsistent("history record does not match claim ledger")
+		}
+	}
+	if x.stats.Claimed != x.claimOrder {
+		return inconsistent("claimed counter does not match claim order")
+	}
+	return nil
+}
+
+const (
+	snapshotMagic   = "gsb/batch68-go-game-achievement-reward-claim/snapshot"
+	snapshotVersion = 1
+)
+
+type snapshotEnvelope struct {
+	Magic    string          `json:"magic"`
+	Version  int             `json:"version"`
+	Checksum string          `json:"checksum"`
+	Payload  json.RawMessage `json:"payload"`
+}
+
+type snapshotTier struct {
+	Level     int   `json:"level"`
+	Threshold int64 `json:"threshold"`
+	Reward    int64 `json:"reward"`
+	Claims    int   `json:"claims"`
+}
+
+type snapshotAchievement struct {
+	ID          string         `json:"id"`
+	Tiers       []snapshotTier `json:"tiers"`
+	Claimed     int            `json:"claimed"`
+	PlayerCount int            `json:"player_count"`
+	Retired     bool           `json:"retired"`
+}
+
+type snapshotPlayer struct {
+	ID           string `json:"id"`
+	Achievements int    `json:"achievements"`
+	Claims       int    `json:"claims"`
+	Reward       int64  `json:"reward"`
+}
+
+type snapshotProgress struct {
+	PlayerID      string `json:"player_id"`
+	AchievementID string `json:"achievement_id"`
+	Progress      int64  `json:"progress"`
+	Reached       int    `json:"reached"`
+	ClaimedMask   uint64 `json:"claimed_mask"`
+}
+
+type snapshotData struct {
+	Version      int                   `json:"version"`
+	Config       Config                `json:"config"`
+	Generation   uint64                `json:"generation"`
+	ClaimOrder   uint64                `json:"claim_order"`
+	Stats        Stats                 `json:"stats"`
+	Achievements []snapshotAchievement `json:"achievements"`
+	RetiredOrder []string              `json:"retired_order"`
+	Players      []snapshotPlayer      `json:"players"`
+	Progress     []snapshotProgress    `json:"progress"`
+	Claims       []ClaimRecord         `json:"claims"`
+	History      []ClaimRecord         `json:"history"`
+}
+
 func (x *AchievementRewardLedger) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	achievementIDs := make([]string, 0, len(x.achievements))
+	for id := range x.achievements {
+		achievementIDs = append(achievementIDs, id)
+	}
+	sort.Strings(achievementIDs)
+	achievements := make([]snapshotAchievement, 0, len(achievementIDs))
+	for _, id := range achievementIDs {
+		achievement := x.achievements[id]
+		tiers := make([]snapshotTier, 0, len(achievement.tiers))
+		for _, tier := range achievement.tiers {
+			tiers = append(tiers, snapshotTier{
+				Level: tier.level, Threshold: tier.threshold, Reward: tier.reward, Claims: tier.claims,
+			})
+		}
+		achievements = append(achievements, snapshotAchievement{
+			ID: achievement.achievementID, Tiers: tiers, Claimed: achievement.claimed,
+			PlayerCount: achievement.playerCount, Retired: achievement.retired,
+		})
+	}
+
+	retiredOrder := make([]string, 0, len(x.retired))
+	for _, shell := range x.retired {
+		retiredOrder = append(retiredOrder, shell.achievementID)
+	}
+
+	playerIDs := make([]string, 0, len(x.players))
+	for id := range x.players {
+		playerIDs = append(playerIDs, id)
+	}
+	sort.Strings(playerIDs)
+	players := make([]snapshotPlayer, 0, len(playerIDs))
+	for _, id := range playerIDs {
+		player := x.players[id]
+		players = append(players, snapshotPlayer{
+			ID: player.playerID, Achievements: player.achievements,
+			Claims: player.claims, Reward: player.rewardTotal,
+		})
+	}
+
+	progressKeys := make([]playerAchievementKey, 0, len(x.progress))
+	for key := range x.progress {
+		progressKeys = append(progressKeys, key)
+	}
+	sort.Slice(progressKeys, func(i, j int) bool {
+		if progressKeys[i].playerID != progressKeys[j].playerID {
+			return progressKeys[i].playerID < progressKeys[j].playerID
+		}
+		return progressKeys[i].achievementID < progressKeys[j].achievementID
+	})
+	progress := make([]snapshotProgress, 0, len(progressKeys))
+	for _, key := range progressKeys {
+		state := x.progress[key]
+		progress = append(progress, snapshotProgress{
+			PlayerID: key.playerID, AchievementID: key.achievementID, Progress: state.progress,
+			Reached: state.reached, ClaimedMask: state.claimedMask,
+		})
+	}
+
+	claims := make([]ClaimRecord, 0, len(x.claims))
+	for _, record := range x.claims {
+		claims = append(claims, ClaimRecord{
+			PlayerID: record.playerID, AchievementID: record.achievementID, Level: record.level,
+			Reward: record.reward, Order: record.order,
+		})
+	}
+	sort.Slice(claims, func(i, j int) bool { return claims[i].Order < claims[j].Order })
+
+	stats := x.stats
+	stats.Generation = x.generation
+	stats.Achievements = x.activeCountLocked()
+	stats.Players = len(x.players)
+	stats.Claims = len(x.claims)
+	data := snapshotData{
+		Version: snapshotVersion, Config: x.cfg, Generation: x.generation, ClaimOrder: x.claimOrder,
+		Stats: stats, Achievements: achievements, RetiredOrder: retiredOrder, Players: players,
+		Progress: progress, Claims: claims, History: append([]ClaimRecord(nil), x.claimHistory...),
+	}
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	checksum := sha256.Sum256(payload)
+	envelope := snapshotEnvelope{
+		Magic: snapshotMagic, Version: snapshotVersion,
+		Checksum: hex.EncodeToString(checksum[:]), Payload: payload,
+	}
+	return json.Marshal(envelope)
 }
 
-// Restore validates a snapshot in full and only then replaces the ledger state.
-// A nil, truncated, corrupted or internally inconsistent image is rejected with
-// ErrBadSnapshot and leaves the ledger unchanged.
+func decodeAchievementSnapshot(data []byte) (*AchievementRewardLedger, error) {
+	bad := func(format string, args ...any) error {
+		return fmt.Errorf("%w: %s", ErrBadSnapshot, fmt.Sprintf(format, args...))
+	}
+	if len(data) == 0 {
+		return nil, bad("empty snapshot")
+	}
+	var envelope snapshotEnvelope
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&envelope); err != nil {
+		return nil, bad("envelope decode: %v", err)
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, bad("trailing data after envelope")
+	}
+	if envelope.Magic != snapshotMagic || envelope.Version != snapshotVersion {
+		return nil, bad("unknown snapshot magic or version")
+	}
+	checksum := sha256.Sum256(envelope.Payload)
+	if hex.EncodeToString(checksum[:]) != envelope.Checksum {
+		return nil, bad("checksum mismatch")
+	}
+
+	var payload snapshotData
+	payloadDecoder := json.NewDecoder(bytes.NewReader(envelope.Payload))
+	payloadDecoder.DisallowUnknownFields()
+	if err := payloadDecoder.Decode(&payload); err != nil {
+		return nil, bad("payload decode: %v", err)
+	}
+	if err := payloadDecoder.Decode(&trailing); err != io.EOF {
+		return nil, bad("trailing data after payload")
+	}
+	if payload.Version != snapshotVersion {
+		return nil, bad("unknown payload version")
+	}
+	if err := validateAchievementConfig(payload.Config); err != nil {
+		return nil, bad("invalid config: %v", err)
+	}
+	if payload.Generation == 0 {
+		return nil, bad("invalid generation")
+	}
+
+	ledger := &AchievementRewardLedger{
+		cfg: payload.Config, generation: payload.Generation, claimOrder: payload.ClaimOrder,
+		stats: payload.Stats, achievements: make(map[string]*achievementRecord, len(payload.Achievements)),
+		players:  make(map[string]*playerRecord, len(payload.Players)),
+		progress: make(map[playerAchievementKey]*progressRecord, len(payload.Progress)),
+		claims:   make(map[claimKey]claimRecord, len(payload.Claims)),
+	}
+	for _, item := range payload.Achievements {
+		if !validLedgerID(item.ID) {
+			return nil, bad("invalid achievement id")
+		}
+		tiers := make([]tierRecord, len(item.Tiers))
+		for i, tier := range item.Tiers {
+			tiers[i] = tierRecord{level: tier.Level, threshold: tier.Threshold, reward: tier.Reward, claims: tier.Claims}
+		}
+		if err := validateTierRecords(tiers); err != nil {
+			return nil, bad("invalid tier ladder")
+		}
+		ledger.achievements[item.ID] = &achievementRecord{
+			achievementID: item.ID, tiers: tiers, claimed: item.Claimed,
+			playerCount: item.PlayerCount, retired: item.Retired,
+		}
+	}
+	for _, achievement := range ledger.achievements {
+		if achievement != nil && !achievement.retired {
+			ledger.activeAchievementCount++
+		}
+	}
+	for _, id := range payload.RetiredOrder {
+		shell := ledger.achievements[id]
+		if shell == nil || !shell.retired {
+			return nil, bad("retired order references invalid shell")
+		}
+		ledger.retired = append(ledger.retired, shell)
+	}
+	for _, item := range payload.Players {
+		if !validLedgerID(item.ID) {
+			return nil, bad("invalid player id")
+		}
+		ledger.players[item.ID] = &playerRecord{
+			playerID: item.ID, achievements: item.Achievements, claims: item.Claims, rewardTotal: item.Reward,
+		}
+	}
+	for _, item := range payload.Progress {
+		if !validLedgerID(item.PlayerID) || !validLedgerID(item.AchievementID) {
+			return nil, bad("invalid progress identity")
+		}
+		ledger.progress[playerAchievementKey{playerID: item.PlayerID, achievementID: item.AchievementID}] = &progressRecord{
+			progress: item.Progress, reached: item.Reached, claimedMask: item.ClaimedMask,
+		}
+	}
+	for _, record := range payload.Claims {
+		if !validLedgerID(record.PlayerID) || !validLedgerID(record.AchievementID) {
+			return nil, bad("invalid claim identity")
+		}
+		key := claimKey{playerID: record.PlayerID, achievementID: record.AchievementID, level: record.Level}
+		ledger.claims[key] = claimRecord{
+			playerID: record.PlayerID, achievementID: record.AchievementID, level: record.Level,
+			reward: record.Reward, order: record.Order,
+		}
+	}
+	ledger.claimHistory = append([]ClaimRecord(nil), payload.History...)
+	if err := ledger.verifyLocked(); err != nil {
+		return nil, bad("inconsistent snapshot: %v", err)
+	}
+	return ledger, nil
+}
+
 func (x *AchievementRewardLedger) Restore(data []byte) error {
-	return errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	candidate, err := decodeAchievementSnapshot(data)
+	if err != nil {
+		return err
+	}
+	x.cfg = candidate.cfg
+	x.generation = candidate.generation
+	x.claimOrder = candidate.claimOrder
+	x.achievements = candidate.achievements
+	x.activeAchievementCount = candidate.activeAchievementCount
+	x.players = candidate.players
+	x.progress = candidate.progress
+	x.claims = candidate.claims
+	x.claimHistory = candidate.claimHistory
+	x.retired = candidate.retired
+	x.stats = candidate.stats
+	x.stats.Restores++
+	return nil
 }
 
-// normalizeAchievementConfig clips a configuration into the documented bounds.
 func normalizeAchievementConfig(cfg Config) Config {
 	if cfg.MaxAchievements <= 0 {
 		cfg.MaxAchievements = DefaultMaxAchievements
@@ -502,8 +1375,6 @@ func normalizeAchievementConfig(cfg Config) Config {
 	return cfg
 }
 
-// validateAchievementConfig reports whether a configuration is inside the hard
-// bounds.
 func validateAchievementConfig(cfg Config) error {
 	if cfg.MaxAchievements < 1 || cfg.MaxAchievements > MaxAchievementsLimit {
 		return ErrBadConfig
