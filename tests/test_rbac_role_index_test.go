@@ -391,8 +391,8 @@ func TestSnapshotRestorePreservesRolesAndEpoch(t *testing.T) {
 	if _, err := index.DeleteRole("writer"); err != nil {
 		t.Fatalf("DeleteRole() after snapshot failed: %v", err)
 	}
-	if _, err := index.Bind("alice", "writer", 30); err != nil {
-		t.Fatalf("Bind() after snapshot failed: %v", err)
+	if _, err := index.Bind("alice", "writer", 30); !errors.Is(err, impl.ErrRoleUnknown) {
+		t.Fatalf("Bind() to deleted role = %v, want %v", err, impl.ErrRoleUnknown)
 	}
 
 	if err := index.Restore(snapshot); err != nil {
