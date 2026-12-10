@@ -2,6 +2,7 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
 
@@ -168,13 +169,13 @@ type policyEntry struct {
 // index and the decision sequence share one policy ceiling, one attribute-value
 // ceiling and one evaluation sequence.
 type PolicyStore struct {
-	mu       sync.Mutex
-	cfg      Config
-	sequence uint64
-	policies map[string]*policyEntry
-	order    []string
-	attrs    map[string]map[string]map[string]struct{}
-	stats    Stats
+	mu        sync.Mutex
+	cfg       Config
+	sequence  uint64
+	policies  map[string]*policyEntry
+	tombQueue []string
+	attrs     map[string]map[string][]string
+	stats     Stats
 }
 
 // NewPolicyStore returns a ready store. A zero or out-of-range configuration is
@@ -185,7 +186,7 @@ func NewPolicyStore(cfg Config) *PolicyStore {
 	return &PolicyStore{
 		cfg:      cfg,
 		policies: make(map[string]*policyEntry),
-		attrs:    make(map[string]map[string]map[string]struct{}),
+		attrs:    make(map[string]map[string][]string),
 	}
 }
 
@@ -202,7 +203,16 @@ func (s *PolicyStore) Config() Config {
 // current usage is rejected with ErrBudgetBelowUsage. Retained policies, the
 // index, the sequence and the counters are kept on success.
 func (s *PolicyStore) Configure(cfg Config) error {
-	return errNotImplemented
+	if err := validatePolicyConfig(cfg); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cfg.MaxPolicies < len(s.policies) || cfg.MaxAttributeValues < s.stats.AttributeValues {
+		return ErrBudgetBelowUsage
+	}
+	s.cfg = cfg
+	return nil
 }
 
 // PutPolicy validates one policy and inserts or replaces it at the logical
@@ -216,7 +226,65 @@ func (s *PolicyStore) Configure(cfg Config) error {
 // values over the value ceiling with ErrAttributeLimit. A tombstoned policy is
 // rejected with ErrPolicyTombstoned until Compact frees it.
 func (s *PolicyStore) PutPolicy(id string, spec PolicySpec, at int64) (PolicyStamp, error) {
-	return PolicyStamp{}, errNotImplemented
+	_ = at
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !validPolicyIdentifier(id) {
+		s.stats.Invalid++
+		return PolicyStamp{}, ErrInvalidPolicy
+	}
+	conditions, err := validatePolicySpec(s.cfg, spec)
+	if err != nil {
+		s.stats.Invalid++
+		return PolicyStamp{}, err
+	}
+
+	entry, exists := s.policies[id]
+	if exists && entry.view.Tombstoned {
+		return PolicyStamp{}, ErrPolicyTombstoned
+	}
+	if !exists {
+		if len(s.policies) >= s.cfg.MaxPolicies {
+			return PolicyStamp{}, ErrPolicyLimit
+		}
+		if s.stats.AttributeValues+countNewIndexTerms(s.attrs, conditions) > s.cfg.MaxAttributeValues {
+			return PolicyStamp{}, ErrAttributeLimit
+		}
+
+		stored := clonePolicySpec(spec)
+		entry = &policyEntry{
+			view: PolicyView{
+				Policy:     id,
+				Version:    1,
+				Tombstoned: false,
+				Spec:       stored,
+			},
+			indexed: len(conditions),
+		}
+		s.policies[id] = entry
+		s.stats.AttributeValues += addIndexReferences(s.attrs, id, conditions)
+		s.stats.Attributes = len(s.attrs)
+		s.stats.Put++
+		s.stats.Live++
+		return policyStamp(id, entry), nil
+	}
+
+	oldConditions := flattenConditions(entry.view.Spec)
+	s.stats.AttributeValues -= removeIndexReferences(s.attrs, id, oldConditions)
+	if s.stats.AttributeValues+countNewIndexTerms(s.attrs, conditions) > s.cfg.MaxAttributeValues {
+		s.stats.AttributeValues += addIndexReferences(s.attrs, id, oldConditions)
+		return PolicyStamp{}, ErrAttributeLimit
+	}
+
+	entry.view.Spec = clonePolicySpec(spec)
+	entry.view.Version++
+	entry.view.Tombstoned = false
+	entry.indexed = len(conditions)
+	s.stats.AttributeValues += addIndexReferences(s.attrs, id, conditions)
+	s.stats.Attributes = len(s.attrs)
+	s.stats.Put++
+	return policyStamp(id, entry), nil
 }
 
 // RemovePolicy marks one live policy tombstoned and drops every condition
@@ -224,26 +292,87 @@ func (s *PolicyStore) PutPolicy(id string, spec PolicySpec, at int64) (PolicySta
 // until Compact frees it. An unknown policy is rejected with ErrPolicyUnknown;
 // an already tombstoned policy with ErrPolicyTombstoned.
 func (s *PolicyStore) RemovePolicy(id string, at int64) (PolicyStamp, error) {
-	return PolicyStamp{}, errNotImplemented
+	_ = at
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.policies[id]
+	if !ok {
+		return PolicyStamp{}, ErrPolicyUnknown
+	}
+	if entry.view.Tombstoned {
+		return PolicyStamp{}, ErrPolicyTombstoned
+	}
+
+	s.stats.AttributeValues -= removeIndexReferences(s.attrs, id, flattenConditions(entry.view.Spec))
+	entry.view.Tombstoned = true
+	entry.indexed = 0
+	s.tombQueue = append(s.tombQueue, id)
+	s.stats.Removed++
+	s.stats.Live--
+	s.stats.Tombstones++
+	s.stats.Attributes = len(s.attrs)
+	return policyStamp(id, entry), nil
 }
 
 // Policy returns the visible configuration of one retained policy, including
 // tombstoned policies. An unknown policy is rejected with ErrPolicyUnknown.
 func (s *PolicyStore) Policy(id string) (PolicyView, error) {
-	return PolicyView{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.policies[id]
+	if !ok {
+		return PolicyView{}, ErrPolicyUnknown
+	}
+	return clonePolicyView(entry.view), nil
 }
 
 // Policies lists retained policy stamps sorted by identifier, including
 // tombstones. A limit below one returns an empty list.
 func (s *PolicyStore) Policies(limit int) ([]PolicyStamp, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return []PolicyStamp{}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ids := make([]string, 0, len(s.policies))
+	for id := range s.policies {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if limit < len(ids) {
+		ids = ids[:limit]
+	}
+	stamps := make([]PolicyStamp, 0, len(ids))
+	for _, id := range ids {
+		stamps = append(stamps, policyStamp(id, s.policies[id]))
+	}
+	return stamps, nil
 }
 
 // AttributeValues lists the values indexed for one attribute key sorted
 // ascending. A limit below one returns an empty list; an unknown key is
 // rejected with ErrAttributeUnknown.
 func (s *PolicyStore) AttributeValues(key string, limit int) ([]string, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return []string{}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	values, ok := s.attrs[key]
+	if !ok {
+		return nil, ErrAttributeUnknown
+	}
+	result := make([]string, 0, len(values))
+	for value := range values {
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	if limit < len(result) {
+		result = result[:limit]
+	}
+	return result, nil
 }
 
 // PoliciesFor lists the live policies indexed under one attribute value sorted
@@ -251,13 +380,66 @@ func (s *PolicyStore) AttributeValues(key string, limit int) ([]string, error) {
 // rejected with ErrAttributeUnknown; a known key without that value returns an
 // empty list.
 func (s *PolicyStore) PoliciesFor(key, value string, limit int) ([]PolicyStamp, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return []PolicyStamp{}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	values, ok := s.attrs[key]
+	if !ok {
+		return nil, ErrAttributeUnknown
+	}
+	refs, ok := values[value]
+	if !ok {
+		return []PolicyStamp{}, nil
+	}
+	ids := refs
+	if limit < len(ids) {
+		ids = ids[:limit]
+	}
+	stamps := make([]PolicyStamp, 0, len(ids))
+	for _, id := range ids {
+		entry := s.policies[id]
+		if entry != nil && !entry.view.Tombstoned {
+			stamps = append(stamps, policyStamp(id, entry))
+		}
+	}
+	return stamps, nil
 }
 
 // Attributes lists the attribute keys in the index sorted ascending with their
 // value and policy counts. A limit below one returns an empty list.
 func (s *PolicyStore) Attributes(limit int) ([]AttributeStamp, error) {
-	return nil, errNotImplemented
+	if limit < 1 {
+		return []AttributeStamp{}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	keys := make([]string, 0, len(s.attrs))
+	for key := range s.attrs {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if limit < len(keys) {
+		keys = keys[:limit]
+	}
+	stamps := make([]AttributeStamp, 0, len(keys))
+	for _, key := range keys {
+		values := s.attrs[key]
+		policySet := make(map[string]struct{})
+		for _, refs := range values {
+			for _, id := range refs {
+				policySet[id] = struct{}{}
+			}
+		}
+		stamps = append(stamps, AttributeStamp{
+			Key:      key,
+			Values:   len(values),
+			Policies: len(policySet),
+		})
+	}
+	return stamps, nil
 }
 
 // Evaluate answers one access question at the logical instant at. The candidate
@@ -269,14 +451,52 @@ func (s *PolicyStore) Attributes(limit int) ([]AttributeStamp, error) {
 // ErrInvalidAttributes. Every completed evaluation advances the evaluation
 // sequence by one.
 func (s *PolicyStore) Evaluate(subject, resource map[string]string, action string, at int64) (Decision, error) {
-	return Decision{}, errNotImplemented
+	_ = at
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !validActionToken(action, MaxActionBytes) {
+		s.stats.Invalid++
+		return Decision{}, ErrInvalidAction
+	}
+	if err := validateEvaluationAttributes(subject, resource); err != nil {
+		s.stats.Invalid++
+		return Decision{}, err
+	}
+
+	s.sequence++
+	decision := s.evaluateLocked(subject, resource, action, s.sequence)
+	s.recordDecisionLocked(decision)
+	return decision, nil
 }
 
 // EvaluateBatch answers one action list against the same attribute sets in the
 // given order. A malformed action or attribute set is rejected before any
 // decision is recorded.
 func (s *PolicyStore) EvaluateBatch(subject, resource map[string]string, actions []string, at int64) ([]Decision, error) {
-	return nil, errNotImplemented
+	_ = at
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := validateEvaluationAttributes(subject, resource); err != nil {
+		s.stats.Invalid++
+		return nil, err
+	}
+	for _, action := range actions {
+		if !validActionToken(action, MaxActionBytes) {
+			s.stats.Invalid++
+			return nil, ErrInvalidAction
+		}
+	}
+
+	decisions := make([]Decision, 0, len(actions))
+	for _, action := range actions {
+		s.sequence++
+		decision := s.evaluateLocked(subject, resource, action, s.sequence)
+		s.recordDecisionLocked(decision)
+		decisions = append(decisions, decision)
+	}
+	return decisions, nil
 }
 
 // Explain evaluates one live policy against the supplied attribute sets without
@@ -284,7 +504,30 @@ func (s *PolicyStore) EvaluateBatch(subject, resource map[string]string, actions
 // reports whether every condition matches. An unknown policy is rejected with
 // ErrPolicyUnknown and a tombstoned policy with ErrPolicyTombstoned.
 func (s *PolicyStore) Explain(id string, subject, resource map[string]string, at int64) (Decision, error) {
-	return Decision{}, errNotImplemented
+	_ = at
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.policies[id]
+	if !ok {
+		return Decision{}, ErrPolicyUnknown
+	}
+	if entry.view.Tombstoned {
+		return Decision{}, ErrPolicyTombstoned
+	}
+	if err := validateEvaluationAttributes(subject, resource); err != nil {
+		s.stats.Invalid++
+		return Decision{}, err
+	}
+
+	matched := policyMatches(entry.view.Spec, subject, resource)
+	return Decision{
+		Allowed:    matched,
+		Policy:     id,
+		Version:    entry.view.Version,
+		Candidates: 1,
+		Evaluated:  s.sequence,
+	}, nil
 }
 
 // Compact frees up to CompactBatch tombstoned policy shells oldest first and
@@ -293,14 +536,61 @@ func (s *PolicyStore) Explain(id string, subject, resource map[string]string, at
 // freed shells, the tombstones left for a later call, the live index references
 // and the live policy count.
 func (s *PolicyStore) Compact() (CompactResult, error) {
-	return CompactResult{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	batch := s.cfg.CompactBatch
+	if batch < 1 {
+		batch = DefaultCompactBatch
+	}
+	limit := batch
+	if limit > len(s.tombQueue) {
+		limit = len(s.tombQueue)
+	}
+
+	freed := 0
+	for i := 0; i < limit; i++ {
+		id := s.tombQueue[i]
+		entry, ok := s.policies[id]
+		if !ok {
+			continue
+		}
+		s.stats.AttributeValues -= removeIndexReferences(s.attrs, id, flattenConditions(entry.view.Spec))
+		delete(s.policies, id)
+		freed++
+	}
+	clear(s.tombQueue[:limit])
+	s.tombQueue = s.tombQueue[limit:]
+	s.stats.Tombstones = len(s.tombQueue)
+	s.stats.Compacted += uint64(freed)
+	s.stats.Attributes = len(s.attrs)
+
+	return CompactResult{
+		Freed:     freed,
+		Remaining: len(s.tombQueue),
+		Indexed:   s.liveReferenceCountLocked(),
+		Live:      s.stats.Live,
+	}, nil
 }
 
 // Rebuild recreates the attribute index from every live policy and returns the
 // number of condition references indexed afterwards. Tombstoned shells and the
 // evaluation sequence are kept.
 func (s *PolicyStore) Rebuild() (int, error) {
-	return 0, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	index, valueCount, references := buildIndexFromPolicies(s.policies)
+	for _, entry := range s.policies {
+		if !entry.view.Tombstoned {
+			entry.indexed = len(flattenConditions(entry.view.Spec))
+		}
+	}
+	s.attrs = index
+	s.stats.Attributes = len(index)
+	s.stats.AttributeValues = valueCount
+	s.stats.Rebuilt++
+	return references, nil
 }
 
 // PolicyCount returns the number of retained policy shells, including
@@ -371,7 +661,9 @@ func (s *PolicyStore) Stats() Stats {
 // accounting and the counters agree with each other. Any disagreement is
 // reported as ErrInconsistent.
 func (s *PolicyStore) Check() error {
-	return errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.checkConsistencyLocked()
 }
 
 // Snapshot returns one opaque, self-contained image of the store: the effective
@@ -380,14 +672,30 @@ func (s *PolicyStore) Check() error {
 // counters. A store restored from the image answers every evaluation and
 // continues every write exactly like the source store.
 func (s *PolicyStore) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return encodeSnapshotLocked(s)
 }
 
 // Restore validates a snapshot in full and only then replaces the store state.
 // A nil, truncated, corrupted or internally inconsistent image is rejected with
 // ErrBadSnapshot and leaves the store unchanged.
 func (s *PolicyStore) Restore(data []byte) error {
-	return errNotImplemented
+	state, err := decodeSnapshot(data)
+	if err != nil {
+		return ErrBadSnapshot
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg = state.cfg
+	s.sequence = state.sequence
+	s.policies = state.policies
+	s.tombQueue = state.tombQueue
+	s.attrs = state.attrs
+	s.stats = state.stats
+	s.stats.Restores++
+	return nil
 }
 
 // normalizePolicyConfig clips a configuration into the documented bounds.
