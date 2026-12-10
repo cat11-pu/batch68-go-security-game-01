@@ -5,11 +5,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour is described by its
-// comment but has not been supplied yet. Read-only getters return their zero
-// value instead.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported while creating, accepting, revoking and expiring invites,
 // while managing guild rosters and while restoring a snapshot.
 var (
@@ -210,15 +205,23 @@ type IndexStamp struct {
 
 // inviteRecord is the private state of one invite.
 type inviteRecord struct {
-	inviteID  string
-	guildID   string
-	playerID  string
-	createdAt uint64
-	expiresAt uint64
-	accepted  bool
-	revoked   bool
-	expired   bool
-	sequence  uint64
+	inviteID    string
+	guildID     string
+	playerID    string
+	createdAt   uint64
+	expiresAt   uint64
+	accepted    bool
+	revoked     bool
+	expired     bool
+	retired     bool
+	sequence    uint64
+	bucketKey   uint64
+	bucketIndex int
+	guildPrev   *inviteRecord
+	guildNext   *inviteRecord
+	playerPrev  *inviteRecord
+	playerNext  *inviteRecord
+	historyPos  int
 }
 
 // memberRecord is the private roster row of one guild member.
@@ -235,10 +238,35 @@ type guildRecord struct {
 	members     map[string]*memberRecord
 	memberOrder []string
 	pending     map[string]*inviteRecord
+	invites     map[string]*inviteRecord
+	pendingHead *inviteRecord
+	pendingTail *inviteRecord
 	accepted    int
 	revoked     int
 	expired     int
 	sequence    uint64
+}
+
+type playerPendingList struct {
+	head *inviteRecord
+	tail *inviteRecord
+}
+
+type expiryHeap []uint64
+
+func (h expiryHeap) Len() int { return len(h) }
+
+func (h expiryHeap) Less(left, right int) bool { return h[left] < h[right] }
+
+func (h expiryHeap) Swap(left, right int) { h[left], h[right] = h[right], h[left] }
+
+func (h *expiryHeap) Push(value any) { *h = append(*h, value.(uint64)) }
+
+func (h *expiryHeap) Pop() any {
+	last := len(*h) - 1
+	key := (*h)[last]
+	*h = (*h)[:last]
+	return key
 }
 
 // GuildInviteLedger owns the invite ledger of every guild and the validity index
@@ -261,9 +289,14 @@ type GuildInviteLedger struct {
 	guilds         map[string]*guildRecord
 	invites        map[string]*inviteRecord
 	expiryBuckets  map[uint64][]*inviteRecord
+	expiryHeap     expiryHeap
+	dueHeap        dueRecordHeap
 	expiryCursor   uint64
 	history        []InviteRecord
 	retired        []*guildRecord
+	playerPending  map[string]*playerPendingList
+	pendingCount   int
+	memberCount    int
 	stats          Stats
 }
 
@@ -278,6 +311,9 @@ func NewGuildInviteLedger(cfg Config) *GuildInviteLedger {
 		guilds:        make(map[string]*guildRecord),
 		invites:       make(map[string]*inviteRecord),
 		expiryBuckets: make(map[uint64][]*inviteRecord),
+		expiryHeap:    make(expiryHeap, 0),
+		dueHeap:       make(dueRecordHeap, 0),
+		playerPending: make(map[string]*playerPendingList),
 	}
 }
 
@@ -292,7 +328,7 @@ func (x *GuildInviteLedger) Config() Config {
 // operations. Unlike the constructor it rejects a value outside the hard bounds
 // with ErrBadConfig and leaves the current state unchanged.
 func (x *GuildInviteLedger) Configure(cfg Config) error {
-	return errNotImplemented
+	return x.configure(cfg)
 }
 
 // Clock returns the current clock tick.
@@ -318,7 +354,7 @@ func (x *GuildInviteLedger) Generation() uint64 {
 // guild creates the guild. The invite expires at clock plus InviteTTL and
 // receives the next creation sequence.
 func (x *GuildInviteLedger) CreateInvite(seed InviteSeed) (InviteStamp, error) {
-	return InviteStamp{}, errNotImplemented
+	return x.createInvite(seed)
 }
 
 // CreateInviteBatch validates every seed and applies the whole batch only when
@@ -327,7 +363,7 @@ func (x *GuildInviteLedger) CreateInvite(seed InviteSeed) (InviteStamp, error) {
 // is created and the corresponding error is returned. An empty batch is
 // rejected with ErrEmptyBatch and every rejected batch increments CreateRejects.
 func (x *GuildInviteLedger) CreateInviteBatch(seeds []InviteSeed) (BatchCreate, error) {
-	return BatchCreate{}, errNotImplemented
+	return x.createInviteBatch(seeds)
 }
 
 // AcceptInvite accepts one pending invite at the current clock and appends the
@@ -338,7 +374,7 @@ func (x *GuildInviteLedger) CreateInviteBatch(seeds []InviteSeed) (BatchCreate, 
 // ErrGuildFull. Every rejected acceptance attempt increments AcceptRejects.
 // Exactly one acceptance can succeed for one invite at one clock tick.
 func (x *GuildInviteLedger) AcceptInvite(inviteID string) (AcceptResult, error) {
-	return AcceptResult{}, errNotImplemented
+	return x.acceptInvite(inviteID)
 }
 
 // AcceptInviteBatch validates every invite first and accepts the whole batch
@@ -347,74 +383,74 @@ func (x *GuildInviteLedger) AcceptInvite(inviteID string) (AcceptResult, error) 
 // new members. Otherwise nothing is accepted and the corresponding error is
 // returned. All successful acceptances in one batch share the same clock.
 func (x *GuildInviteLedger) AcceptInviteBatch(inviteIDs []string) (BatchAccept, error) {
-	return BatchAccept{}, errNotImplemented
+	return x.acceptInviteBatch(inviteIDs)
 }
 
 // RevokeInvite revokes one pending invite. An unknown invite is rejected with
 // ErrInviteUnknown, an accepted invite with ErrInviteAccepted, a repeated
 // revocation with ErrInviteRevoked and an expired invite with ErrInviteExpired.
 func (x *GuildInviteLedger) RevokeInvite(inviteID string) (InviteStamp, error) {
-	return InviteStamp{}, errNotImplemented
+	return x.revokeInvite(inviteID)
 }
 
 // Status returns the visible state of one invite. An unknown invite is rejected
 // with ErrInviteUnknown.
 func (x *GuildInviteLedger) Status(inviteID string) (InviteStatus, error) {
-	return InviteStatus{}, errNotImplemented
+	return x.status(inviteID)
 }
 
 // Remaining returns how many ticks one pending invite is still valid. A
 // non-pending invite reports zero. An unknown invite is rejected with
 // ErrInviteUnknown.
 func (x *GuildInviteLedger) Remaining(inviteID string) (uint64, error) {
-	return 0, errNotImplemented
+	return x.remaining(inviteID)
 }
 
 // GuildOfPlayer returns the roster row of one member. An unknown guild is
 // rejected with ErrGuildUnknown and a player that is not a member with
 // ErrMemberUnknown.
 func (x *GuildInviteLedger) GuildOfPlayer(guildID, playerID string) (MemberStamp, error) {
-	return MemberStamp{}, errNotImplemented
+	return x.guildOfPlayer(guildID, playerID)
 }
 
 // MembersOf lists the roster of one guild in join order, oldest first. An
 // unknown guild is rejected with ErrGuildUnknown; a non-positive limit returns
 // an empty list.
 func (x *GuildInviteLedger) MembersOf(guildID string, limit int) ([]MemberStamp, error) {
-	return nil, errNotImplemented
+	return x.membersOf(guildID, limit)
 }
 
 // PendingForGuild lists the pending invites of one guild in creation order. An
 // unknown guild is rejected with ErrGuildUnknown; a non-positive limit returns
 // an empty list.
 func (x *GuildInviteLedger) PendingForGuild(guildID string, limit int) ([]InviteStamp, error) {
-	return nil, errNotImplemented
+	return x.pendingForGuild(guildID, limit)
 }
 
 // PendingForPlayer lists the pending invites of one player across guilds in
 // creation order. A player without pending invites gets an empty list; a
 // non-positive limit returns an empty list.
 func (x *GuildInviteLedger) PendingForPlayer(playerID string, limit int) ([]InviteStamp, error) {
-	return nil, errNotImplemented
+	return x.pendingForPlayer(playerID, limit)
 }
 
 // GuildReport aggregates the invites and members of one guild. An unknown guild
 // is rejected with ErrGuildUnknown.
 func (x *GuildInviteLedger) GuildReport(guildID string) (GuildStamp, error) {
-	return GuildStamp{}, errNotImplemented
+	return x.guildReport(guildID)
 }
 
 // NextExpiry returns the pending invite whose expiry tick comes first, with ties
 // broken by creation sequence. When no invite is pending the call is rejected
 // with ErrNoExpiry.
 func (x *GuildInviteLedger) NextExpiry() (DueInvite, error) {
-	return DueInvite{}, errNotImplemented
+	return x.nextExpiry()
 }
 
 // UpcomingExpiries lists pending invites in expiry order, ties by creation
 // sequence. A non-positive limit returns an empty list.
 func (x *GuildInviteLedger) UpcomingExpiries(limit int) ([]DueInvite, error) {
-	return nil, errNotImplemented
+	return x.upcomingExpiries(limit)
 }
 
 // Advance moves the clock forward to now, which must not be below the current
@@ -422,34 +458,34 @@ func (x *GuildInviteLedger) UpcomingExpiries(limit int) ([]DueInvite, error) {
 // at or behind the cursor are visited and every pending invite whose expiry tick
 // is at or before now becomes expired exactly once.
 func (x *GuildInviteLedger) Advance(now uint64) (ExpireResult, error) {
-	return ExpireResult{}, errNotImplemented
+	return x.advance(now)
 }
 
 // RecentInvites returns the invite history newest first. Only the newest
 // MaxInvites invites are retained; a non-positive limit returns an empty list.
 func (x *GuildInviteLedger) RecentInvites(limit int) ([]InviteRecord, error) {
-	return nil, errNotImplemented
+	return x.recentInvites(limit)
 }
 
 // RetireGuild removes one guild, its invites and its members from the ledger,
 // from the validity index and from the roster, and keeps its shell for a later
 // compaction. An unknown guild is rejected with ErrGuildUnknown.
 func (x *GuildInviteLedger) RetireGuild(guildID string) (GuildStamp, error) {
-	return GuildStamp{}, errNotImplemented
+	return x.retireGuild(guildID)
 }
 
 // RotateIndex advances the ledger generation and returns the new marker. Expiry
 // ticks, accept order and rosters are unchanged; the rotation only changes which
 // generation subsequent answers are attributed to.
 func (x *GuildInviteLedger) RotateIndex() (IndexStamp, error) {
-	return IndexStamp{}, errNotImplemented
+	return x.rotateIndex()
 }
 
 // Compact frees up to CompactBatch retired guild shells, oldest first, and drops
 // empty expiry buckets. The completed call reports the freed shells, the shells
 // left for a later call, the live guild count and the pending invite count.
 func (x *GuildInviteLedger) Compact() (CompactResult, error) {
-	return CompactResult{}, errNotImplemented
+	return x.compact()
 }
 
 // Capacity returns the effective tracked-guild ceiling.
@@ -461,17 +497,23 @@ func (x *GuildInviteLedger) Capacity() int {
 
 // GuildCount returns the number of live tracked guilds.
 func (x *GuildInviteLedger) GuildCount() int {
-	return 0
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return len(x.guilds)
 }
 
 // PendingCount returns the number of pending invites.
 func (x *GuildInviteLedger) PendingCount() int {
-	return 0
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.pendingCount
 }
 
 // MemberCount returns the number of guild members.
 func (x *GuildInviteLedger) MemberCount() int {
-	return 0
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.memberCount
 }
 
 // Stats returns the counters and current gauges of the ledger.
@@ -481,6 +523,10 @@ func (x *GuildInviteLedger) Stats() Stats {
 	stats := x.stats
 	stats.Clock = x.clock
 	stats.Generation = x.generation
+	stats.Guilds = len(x.guilds)
+	stats.Pending = x.pendingCount
+	stats.Members = x.memberCount
+	stats.Due = x.pendingCount
 	return stats
 }
 
@@ -488,7 +534,9 @@ func (x *GuildInviteLedger) Stats() Stats {
 // and the counters agree with each other. Any disagreement is reported as
 // ErrInconsistent.
 func (x *GuildInviteLedger) Verify() error {
-	return errNotImplemented
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.verifyLocked()
 }
 
 // Snapshot returns one opaque, self-contained image of the ledger: the effective
@@ -497,14 +545,14 @@ func (x *GuildInviteLedger) Verify() error {
 // invite history and the counters. A ledger restored from the image answers
 // every check and continues every acceptance exactly like the source ledger.
 func (x *GuildInviteLedger) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	return x.snapshot()
 }
 
 // Restore validates a snapshot in full and only then replaces the ledger state.
 // A nil, truncated, corrupted or internally inconsistent image is rejected with
 // ErrBadSnapshot and leaves the ledger unchanged.
 func (x *GuildInviteLedger) Restore(data []byte) error {
-	return errNotImplemented
+	return x.restore(data)
 }
 
 // normalizeGuildConfig clips a configuration into the documented bounds.
