@@ -2,11 +2,12 @@ package task
 
 import (
 	"errors"
+	"sort"
+	"strconv"
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
+// errNotImplemented marks operations that are not part of the completed ledger.
 var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the projection broker.
@@ -53,8 +54,8 @@ const (
 
 // ProjectionLimits bounds one projected token broker. MaxBindingsPerAccount is
 // the number of node bindings one service account may hold, MaxTokensPerBinding
-// the live tokens one binding may carry per audience, and MaxTTL the longest
-// audience lifetime the broker accepts.
+// the live tokens one binding may carry, and MaxTTL the longest audience
+// lifetime the broker accepts.
 type ProjectionLimits struct {
 	MaxAccounts           int
 	MaxAudiences          int
@@ -119,13 +120,12 @@ type accountEntry struct {
 	bindings []string
 }
 
-// audienceEntry is one audience grant and its token index.
+// audienceEntry is one audience grant and its aggregate token count.
 type audienceEntry struct {
-	view     AudienceGrantView
-	tokenIDs []string
+	view AudienceGrantView
 }
 
-// bindingEntry is one node binding and its token index.
+// bindingEntry is one node binding and its mint-ordered token index.
 type bindingEntry struct {
 	view     BindingView
 	tokenIDs []string
@@ -137,12 +137,18 @@ type tokenEntry struct {
 	expires int
 }
 
+// nodeBindingKey enforces one binding per account and node during restoration.
+type nodeBindingKey struct {
+	Account string
+	Node    string
+}
+
 // TokenProjectionBroker projects admitted service accounts onto node bindings
 // and mints audience-scoped tokens that remain usable only while the binding
 // epoch is current.
 type TokenProjectionBroker struct {
 	limits    ProjectionLimits
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	seq       uint64
 	clock     int
 	accounts  map[string]*accountEntry
@@ -162,66 +168,253 @@ func NewTokenProjectionBroker(limits ProjectionLimits) *TokenProjectionBroker {
 	}
 }
 
+func (b *TokenProjectionBroker) nextID(prefix string) string {
+	b.seq++
+	return prefix + "-" + strconv.FormatUint(b.seq, 10)
+}
+
+func accountSnapshotLocked(entry *accountEntry) AccountView {
+	view := entry.view
+	view.Bindings = len(entry.bindings)
+	return view
+}
+
+func bindingSnapshotLocked(entry *bindingEntry) BindingView {
+	view := entry.view
+	view.Tokens = len(entry.tokenIDs)
+	return view
+}
+
+func tokenSnapshotLocked(entry *tokenEntry, clock int) TokenView {
+	view := entry.view
+	remaining := entry.expires - clock
+	if remaining < 0 {
+		remaining = 0
+	}
+	view.RemainingTTL = remaining
+	if view.State == TokenMinted && entry.expires <= clock {
+		view.State = TokenExpired
+	}
+	return view
+}
+
+// tokenIsActiveLocked reports whether a token is the live member of its
+// binding/audience/epoch account.
+func tokenIsActiveLocked(token *tokenEntry, clock int, binding *bindingEntry) bool {
+	if token.view.State != TokenMinted || token.expires <= clock {
+		return false
+	}
+	if binding == nil || binding.view.State == BindingReleased {
+		return false
+	}
+	return token.view.Epoch == binding.view.Epoch
+}
+
 // ApplyLimits replaces the bounds of the broker. Every bound must be positive;
 // a rejected update leaves the previous bounds in place.
 func (b *TokenProjectionBroker) ApplyLimits(limits ProjectionLimits) error {
-	return errNotImplemented
+	if !validProjectionLimits(limits) {
+		return ErrInvalidArgument
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.limits = limits
+	return nil
 }
 
 // Limits returns the bounds the broker was built with.
 func (b *TokenProjectionBroker) Limits() ProjectionLimits {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	return b.limits
 }
 
 // AdmitAccount admits one service account in a namespace.
 func (b *TokenProjectionBroker) AdmitAccount(name, namespace string) (AccountView, error) {
-	return AccountView{}, errNotImplemented
+	if name == "" || namespace == "" {
+		return AccountView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if _, exists := b.accounts[name]; exists {
+		return AccountView{}, ErrAccountExists
+	}
+	if len(b.accounts) >= b.limits.MaxAccounts {
+		return AccountView{}, ErrAccountCap
+	}
+
+	entry := &accountEntry{view: AccountView{
+		Name:      name,
+		Namespace: namespace,
+		State:     AccountAdmitted,
+	}}
+	b.accounts[name] = entry
+	return entry.view, nil
 }
 
 // Account returns the public view of one admitted account.
 func (b *TokenProjectionBroker) Account(name string) (AccountView, bool) {
-	return AccountView{}, false
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	entry, ok := b.accounts[name]
+	if !ok {
+		return AccountView{}, false
+	}
+	return accountSnapshotLocked(entry), true
 }
 
-// Accounts lists every admitted account in name order.
+// Accounts lists every account record in name order.
 func (b *TokenProjectionBroker) Accounts() []AccountView {
-	return nil
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	names := make([]string, 0, len(b.accounts))
+	for name := range b.accounts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	accounts := make([]AccountView, 0, len(names))
+	for _, name := range names {
+		accounts = append(accounts, accountSnapshotLocked(b.accounts[name]))
+	}
+	return accounts
 }
 
-// SuspendAccount suspends one account and blocks new projections and tokens.
+// SuspendAccount suspends one account and blocks new projections, minting and
+// redemptions.
 func (b *TokenProjectionBroker) SuspendAccount(name string) (AccountView, error) {
-	return AccountView{}, errNotImplemented
+	if name == "" {
+		return AccountView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	entry, ok := b.accounts[name]
+	if !ok {
+		return AccountView{}, ErrAccountUnknown
+	}
+	switch entry.view.State {
+	case AccountSuspended:
+		return AccountView{}, ErrAccountSuspended
+	case AccountClosed:
+		return AccountView{}, ErrAccountClosed
+	}
+
+	entry.view.State = AccountSuspended
+	return entry.view, nil
 }
 
-// CloseAccount closes one account and invalidates its bindings and tokens.
+// CloseAccount closes one account. Its binding and token records remain in the
+// ledger for chain validation, but their public binding views are withdrawn
+// and every redemption is rejected through the account gate.
 func (b *TokenProjectionBroker) CloseAccount(name string) (AccountView, error) {
-	return AccountView{}, errNotImplemented
+	if name == "" {
+		return AccountView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	entry, ok := b.accounts[name]
+	if !ok {
+		return AccountView{}, ErrAccountUnknown
+	}
+	if entry.view.State == AccountClosed {
+		return AccountView{}, ErrAccountClosed
+	}
+
+	entry.view.State = AccountClosed
+	return entry.view, nil
 }
 
 // GrantAudience grants one audience with its maximum token lifetime.
 func (b *TokenProjectionBroker) GrantAudience(audience string, maxTTL int) (AudienceGrantView, error) {
-	return AudienceGrantView{}, errNotImplemented
+	if audience == "" || maxTTL <= 0 {
+		return AudienceGrantView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if _, exists := b.audiences[audience]; exists {
+		return AudienceGrantView{}, ErrAudienceExists
+	}
+	if maxTTL > b.limits.MaxTTL {
+		return AudienceGrantView{}, ErrInvalidArgument
+	}
+	if len(b.audiences) >= b.limits.MaxAudiences {
+		return AudienceGrantView{}, ErrAudienceCap
+	}
+
+	entry := &audienceEntry{view: AudienceGrantView{
+		Audience: audience,
+		MaxTTL:   maxTTL,
+		State:    AudienceGranted,
+	}}
+	b.audiences[audience] = entry
+	return entry.view, nil
 }
 
 // AudienceGrant returns the public view of one granted audience.
 func (b *TokenProjectionBroker) AudienceGrant(audience string) (AudienceGrantView, bool) {
-	return AudienceGrantView{}, false
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	entry, ok := b.audiences[audience]
+	if !ok {
+		return AudienceGrantView{}, false
+	}
+	return entry.view, true
 }
 
-// AudienceGrants lists every granted audience in name order.
+// AudienceGrants lists every audience grant in name order.
 func (b *TokenProjectionBroker) AudienceGrants() []AudienceGrantView {
-	return nil
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	names := make([]string, 0, len(b.audiences))
+	for audience := range b.audiences {
+		names = append(names, audience)
+	}
+	sort.Strings(names)
+
+	grants := make([]AudienceGrantView, 0, len(names))
+	for _, audience := range names {
+		grants = append(grants, b.audiences[audience].view)
+	}
+	return grants
 }
 
 // WithdrawAudience withdraws one audience and blocks further tokens and
 // redemptions against it.
 func (b *TokenProjectionBroker) WithdrawAudience(audience string) (AudienceGrantView, error) {
-	return AudienceGrantView{}, errNotImplemented
+	if audience == "" {
+		return AudienceGrantView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	entry, ok := b.audiences[audience]
+	if !ok {
+		return AudienceGrantView{}, ErrAudienceUnknown
+	}
+	if entry.view.State == AudienceWithdrawn {
+		return AudienceGrantView{}, ErrAudienceWithdrawn
+	}
+
+	entry.view.State = AudienceWithdrawn
+	return entry.view, nil
 }
 
-// AccountCount reports how many accounts are admitted.
+// AccountCount reports how many account records are held.
 func (b *TokenProjectionBroker) AccountCount() int {
-	return 0
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.accounts)
 }
 
 // validProjectionLimits reports whether the bounds are usable.
