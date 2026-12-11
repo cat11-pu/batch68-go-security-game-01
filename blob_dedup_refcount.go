@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"strconv"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the blob arena.
 var (
@@ -91,6 +88,30 @@ type LeaseView struct {
 	Generation uint64
 }
 
+type ticketState uint8
+
+const (
+	ticketStateOpen ticketState = iota + 1
+	ticketStateCommitted
+	ticketStateAborted
+)
+
+type blobState uint8
+
+const (
+	blobStateSealed blobState = iota + 1
+	blobStateRetiring
+	blobStateSwept
+)
+
+type leaseState uint8
+
+const (
+	leaseStateActive leaseState = iota + 1
+	leaseStateExpired
+	leaseStateReleased
+)
+
 // ArenaStats counts the activity of one arena.
 type ArenaStats struct {
 	Blobs    int
@@ -113,42 +134,237 @@ type ArenaStats struct {
 // BlobArena stages namespace keys against content digests, seals them into
 // blocks and keeps blocks alive through lease tokens rather than raw refcounts.
 type BlobArena struct {
-	cfg     BlobLimits
-	mu      sync.Mutex
-	seq     uint64
-	tickets map[string]*ticketEntry
-	blobs   map[string]*blobEntry
-	leases  map[string]*leaseEntry
-	stats   ArenaStats
+	cfg BlobLimits
+	mu  sync.Mutex
+
+	nextTicket uint64
+	nextBlob   uint64
+	nextLease  uint64
+	watermark  int64
+
+	tickets      map[string]*ticketEntry
+	openKeys     map[namespaceKey]string
+	blobs        map[string]*blobEntry
+	blobByDigest map[string]string
+	retiring     map[string]*blobEntry
+	retireQueue  retireQueue
+	leases       map[string]*leaseEntry
+	stats        ArenaStats
+}
+
+type retireQueue []*blobEntry
+
+func (q retireQueue) Len() int { return len(q) }
+
+func (q retireQueue) Less(i, j int) bool {
+	if q[i].retiringAt == q[j].retiringAt {
+		return q[i].generation < q[j].generation
+	}
+	return q[i].retiringAt < q[j].retiringAt
+}
+
+func (q retireQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+
+func (q *retireQueue) Push(value any) {
+	*q = append(*q, value.(*blobEntry))
+}
+
+func (q *retireQueue) Pop() any {
+	old := *q
+	last := old[len(old)-1]
+	old[len(old)-1] = nil
+	*q = old[:len(old)-1]
+	if len(*q) == 0 {
+		*q = nil
+	}
+	return last
+}
+
+// namespaceKey identifies the namespace object a staging ticket owns.
+type namespaceKey struct {
+	namespace string
+	key       string
 }
 
 // ticketEntry is one staging ticket and the bookkeeping that is not part of its
 // public view.
 type ticketEntry struct {
-	view TicketView
+	namespace  string
+	key        string
+	digest     string
+	bytes      int64
+	generation uint64
+	state      ticketState
 }
 
 // blobEntry is one sealed block and the bookkeeping that is not part of its
 // public view.
 type blobEntry struct {
-	view       BlobView
+	digest     string
+	bytes      int64
+	generation uint64
+	state      blobState
 	retiringAt int64
-	leases     int
+	roots      int
+	active     int
+	head       *leaseEntry
+	tail       *leaseEntry
 }
 
 // leaseEntry is one lease token and the bookkeeping that is not part of its
 // public view.
 type leaseEntry struct {
-	view LeaseView
+	blob      *blobEntry
+	owner     string
+	prev      *leaseEntry
+	next      *leaseEntry
+	order     uint64
+	expiresAt int64
+	state     leaseState
+	isRoot    bool
+	linked    bool
 }
 
 // NewBlobArena builds an empty arena with the given bounds.
 func NewBlobArena(limits BlobLimits) *BlobArena {
 	return &BlobArena{
-		cfg:     limits,
-		seq:     1,
-		tickets: make(map[string]*ticketEntry),
-		blobs:   make(map[string]*blobEntry),
-		leases:  make(map[string]*leaseEntry),
+		cfg:          limits,
+		nextTicket:   1,
+		nextBlob:     1,
+		nextLease:    1,
+		tickets:      make(map[string]*ticketEntry),
+		openKeys:     make(map[namespaceKey]string),
+		blobs:        make(map[string]*blobEntry),
+		blobByDigest: make(map[string]string),
+		retiring:     make(map[string]*blobEntry),
+		leases:       make(map[string]*leaseEntry),
+	}
+}
+
+func (s ticketState) name() string {
+	switch s {
+	case ticketStateOpen:
+		return TicketOpen
+	case ticketStateCommitted:
+		return TicketCommitted
+	case ticketStateAborted:
+		return TicketAborted
+	default:
+		return ""
+	}
+}
+
+func (s blobState) name() string {
+	switch s {
+	case blobStateSealed:
+		return BlobSealed
+	case blobStateRetiring:
+		return BlobRetiring
+	case blobStateSwept:
+		return BlobSwept
+	default:
+		return ""
+	}
+}
+
+func (s leaseState) name() string {
+	switch s {
+	case leaseStateActive:
+		return LeaseActive
+	case leaseStateExpired:
+		return LeaseExpired
+	case leaseStateReleased:
+		return LeaseReleased
+	default:
+		return ""
+	}
+}
+
+func parseTicketState(state string) (ticketState, bool) {
+	switch state {
+	case TicketOpen:
+		return ticketStateOpen, true
+	case TicketCommitted:
+		return ticketStateCommitted, true
+	case TicketAborted:
+		return ticketStateAborted, true
+	default:
+		return 0, false
+	}
+}
+
+func parseBlobState(state string) (blobState, bool) {
+	switch state {
+	case BlobSealed:
+		return blobStateSealed, true
+	case BlobRetiring:
+		return blobStateRetiring, true
+	case BlobSwept:
+		return blobStateSwept, true
+	default:
+		return 0, false
+	}
+}
+
+func parseLeaseState(state string) (leaseState, bool) {
+	switch state {
+	case LeaseActive:
+		return leaseStateActive, true
+	case LeaseExpired:
+		return leaseStateExpired, true
+	case LeaseReleased:
+		return leaseStateReleased, true
+	default:
+		return 0, false
+	}
+}
+
+func ticketID(generation uint64) string {
+	return "t" + strconv.FormatUint(generation, 36)
+}
+
+func blobID(generation uint64) string {
+	return "b" + strconv.FormatUint(generation, 36)
+}
+
+func leaseID(order uint64) string {
+	return "l" + strconv.FormatUint(order, 36)
+}
+
+func (e *ticketEntry) view() TicketView {
+	return TicketView{
+		TicketID:   ticketID(e.generation),
+		Namespace:  e.namespace,
+		Key:        e.key,
+		Digest:     e.digest,
+		Bytes:      e.bytes,
+		State:      e.state.name(),
+		Generation: e.generation,
+	}
+}
+
+func (b *blobEntry) id() string {
+	return blobID(b.generation)
+}
+
+func (b *blobEntry) view() BlobView {
+	return BlobView{
+		BlobID:     b.id(),
+		Digest:     b.digest,
+		Bytes:      b.bytes,
+		State:      b.state.name(),
+		Generation: b.generation,
+		Leases:     b.roots,
+	}
+}
+
+func (l *leaseEntry) view() LeaseView {
+	return LeaseView{
+		LeaseID:    leaseID(l.order),
+		BlobID:     l.blob.id(),
+		Owner:      l.owner,
+		State:      l.state.name(),
+		ExpiresAt:  l.expiresAt,
+		Generation: l.blob.generation,
 	}
 }
