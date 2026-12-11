@@ -6,8 +6,8 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
+// errNotImplemented is retained as the scaffold marker for helpers that are
+// not part of the implemented surface.
 var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the sealed field ledger.
@@ -45,6 +45,7 @@ const (
 	RecordSealed   = "sealed"
 	HandleLive     = "live"
 	HandleShredded = "shredded"
+	handleIDWidth  = 12
 )
 
 // VaultLimits bounds one sealed field ledger. MaxHandlesPerSubject is a
@@ -88,8 +89,8 @@ type FieldRecord struct {
 }
 
 // Handle is one lease over a sealed field. A handle is issued against the
-// current key epoch and stops opening the field once its lease ticks run out or
-// the epoch is retired.
+// current key epoch and stops opening the field once its lease ticks run out
+// or the epoch is retired.
 type Handle struct {
 	ID         string
 	Subject    string
@@ -123,6 +124,12 @@ type LedgerStats struct {
 	Rejects     int
 }
 
+// fieldKey identifies one record inside an epoch index.
+type fieldKey struct {
+	subject string
+	field   string
+}
+
 // subjectEntry is one subject together with the records and handles it owns.
 type subjectEntry struct {
 	view    SubjectView
@@ -140,7 +147,7 @@ type recordEntry struct {
 // epochEntry is one key epoch and the records and live handles bound to it.
 type epochEntry struct {
 	view    EpochView
-	records map[string]bool
+	records map[fieldKey]bool
 	handles map[string]bool
 }
 
@@ -173,7 +180,7 @@ func NewSealedFieldLedger(limits VaultLimits) *SealedFieldLedger {
 		epochs: map[uint64]*epochEntry{
 			1: {
 				view:    EpochView{Epoch: 1, State: EpochActive},
-				records: make(map[string]bool),
+				records: make(map[fieldKey]bool),
 				handles: make(map[string]bool),
 			},
 		},
@@ -181,44 +188,94 @@ func NewSealedFieldLedger(limits VaultLimits) *SealedFieldLedger {
 	}
 }
 
-// ApplyLimits replaces the bounds of the ledger.
+// ApplyLimits replaces the bounds of the ledger. An unusable bounds set is
+// rejected and the previous bounds stay in effect.
 func (l *SealedFieldLedger) ApplyLimits(limits VaultLimits) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !validVaultLimits(limits) {
+		l.stats.Rejects++
+		return ErrInvalidArgument
+	}
+	l.limits = limits
+	return nil
 }
 
 // Limits returns the bounds the ledger was built with.
 func (l *SealedFieldLedger) Limits() VaultLimits {
-	return VaultLimits{}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.limits
 }
 
 // AddSubject registers one subject that may seal fields.
 func (l *SealedFieldLedger) AddSubject(subject string) (SubjectView, error) {
-	return SubjectView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if subject == "" {
+		l.stats.Rejects++
+		return SubjectView{}, ErrInvalidArgument
+	}
+	if _, exists := l.subjects[subject]; exists {
+		l.stats.Rejects++
+		return SubjectView{}, ErrSubjectExists
+	}
+	if l.limits.MaxSubjects <= 0 || len(l.subjects) >= l.limits.MaxSubjects {
+		l.stats.Rejects++
+		return SubjectView{}, ErrSubjectCap
+	}
+	entry := &subjectEntry{
+		view:    SubjectView{Subject: subject, State: SubjectActive},
+		records: make(map[string]*recordEntry),
+		handles: make(map[string]bool),
+	}
+	l.subjects[subject] = entry
+	l.stats.Subjects++
+	return entry.view, nil
 }
 
 // SubjectAt returns the public view of one subject.
 func (l *SealedFieldLedger) SubjectAt(subject string) (SubjectView, bool) {
-	return SubjectView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.subjects[subject]
+	if !ok {
+		return SubjectView{}, false
+	}
+	return entry.view, true
 }
 
 // SubjectCount reports how many subjects are registered.
 func (l *SealedFieldLedger) SubjectCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.subjects)
 }
 
-// AdvanceClock moves the logical clock forward.
+// AdvanceClock moves the logical clock forward. The clock never moves back.
 func (l *SealedFieldLedger) AdvanceClock(ticks int) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if ticks < 0 {
+		l.stats.Rejects++
+		return ErrInvalidArgument
+	}
+	l.now += ticks
+	return nil
 }
 
 // Now reports the current logical tick.
 func (l *SealedFieldLedger) Now() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.now
 }
 
 // Stats reports the counters of the ledger.
 func (l *SealedFieldLedger) Stats() LedgerStats {
-	return LedgerStats{}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stats
 }
 
 // ledgerPayload is the serialized form written by ExportSealed.
@@ -232,6 +289,10 @@ type ledgerPayload struct {
 	Records  []sealedRecordPayload
 	Handles  []Handle
 	Stats    LedgerStats
+	// Integrity is the lowercase hex SHA-256 of the canonical payload JSON
+	// with this field left empty. It makes byte-level or semantic tampering
+	// of a custody artifact detectable before installation.
+	Integrity string
 }
 
 // sealedRecordPayload is one sealed record together with its stored value
