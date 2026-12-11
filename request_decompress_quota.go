@@ -7,10 +7,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the inflate gate.
 var (
 	ErrInvalidArgument     = errors.New("invalid argument")
@@ -106,8 +102,9 @@ type ChargeStats struct {
 // quota and suspends connections that break the ratio gate.
 type InflateCreditLedger struct {
 	limits    BudgetLimits
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	epoch     uint64
+	rotated   bool
 	remaining int64
 	conns     map[string]*connEntry
 	stats     ChargeStats
@@ -120,6 +117,8 @@ type connEntry struct {
 	windowWire  int64
 	windowPlain int64
 	frames      []FrameReceipt
+	totalFrames int64
+	chargeMu    sync.Mutex
 }
 
 // NewInflateCreditLedger builds an empty gate with the given limits.
@@ -135,12 +134,40 @@ func NewInflateCreditLedger(limits BudgetLimits) *InflateCreditLedger {
 // ApplyLimits replaces the limits of the gate. Invalid limits are rejected and
 // leave the previous limits in place.
 func (l *InflateCreditLedger) ApplyLimits(limits BudgetLimits) error {
-	return errNotImplemented
+	if !validBudgetLimits(limits) {
+		return ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	active := 0
+	allocated := int64(0)
+	for _, conn := range l.conns {
+		if !activeState(conn.view.State) {
+			continue
+		}
+		active++
+		allocated += conn.view.Reserved + conn.view.Spent
+	}
+	if active > limits.MaxConnections || allocated > limits.GlobalPlainBytes {
+		return ErrInvalidArgument
+	}
+
+	l.limits = limits
+	l.remaining = limits.GlobalPlainBytes - allocated
+	return nil
 }
 
 // Limits returns the limits the gate was built with.
 func (l *InflateCreditLedger) Limits() BudgetLimits {
-	return BudgetLimits{}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.limits
+}
+
+func activeState(state string) bool {
+	return state == ConnStreaming || state == ConnSuspended
 }
 
 // validBudgetLimits reports whether the limits are usable.
