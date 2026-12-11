@@ -355,13 +355,13 @@ func TestCacheCapacityEnforcedAndReleased(t *testing.T) {
 	if n := c.Entries(); n != 2 {
 		t.Fatalf("Entries() = %d, want 2", n)
 	}
-	if removed := c.PurgeExpired(6000); removed != 2 {
+	if removed := c.PurgeExpired(3800); removed != 2 {
 		t.Fatalf("PurgeExpired = %d, want 2", removed)
 	}
 	if n := c.Entries(); n != 0 {
 		t.Fatalf("Entries() = %d, want 0 after the purge", n)
 	}
-	entry, err := c.ProveNXDOMAIN("example.", "cc", 6100)
+	entry, err := c.ProveNXDOMAIN("example.", "cc", 4100)
 	if err != nil {
 		t.Fatalf("proof after the purge failed: %v", err)
 	}
