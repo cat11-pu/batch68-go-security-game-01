@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the chroma tile ledger.
 var (
@@ -41,9 +38,10 @@ type LedgerConfig struct {
 }
 
 // PlaneView is the externally visible state of one bound chroma plane. Pass is
-// the currently open pass number (zero when closed), Sealed the last sealed
-// pass number, Claims the tiles claimed by the open pass, Spans the retained
-// spans, Tiles the covered tile count and Watermark the highest evicted pass.
+// the currently open pass number (zero when closed), Sealed the newest pass
+// number handed out, Claims the tiles claimed by the open pass, Spans the
+// retained spans, Tiles the covered tile count and Watermark the highest
+// evicted pass.
 type PlaneView struct {
 	PlaneID   string
 	Cols      int
@@ -112,14 +110,42 @@ type LedgerStats struct {
 	Scanned   int64
 }
 
-// planeRow keeps the claim buffer and span table of one plane.
+// planeRow keeps the claim buffer and span table of one plane. openPass is zero
+// while no pass is open. nextPass is the next pass number to hand out and never
+// reuses a number. sealed is the last pass that actually sealed. watermark is
+// the highest evicted pass.
 type planeRow struct {
-	view     PlaneView
-	claims   []ClaimView
-	spans    []SpanView
-	claimed  map[int]struct{}
-	passOpen bool
-	sealed   uint64
+	id   string
+	cols int
+	rows int
+
+	openPass  uint64
+	nextPass  uint64
+	sealed    uint64
+	watermark uint64
+
+	claims  []ClaimView
+	spans   []SpanView
+	claimed map[int]struct{}
+	tiles   int64
+}
+
+func (p *planeRow) snapshot() PlaneView {
+	return PlaneView{
+		PlaneID:   p.id,
+		Cols:      p.cols,
+		Rows:      p.rows,
+		Pass:      p.openPass,
+		Sealed:    p.nextPass,
+		Claims:    len(p.claims),
+		Spans:     len(p.spans),
+		Tiles:     p.tiles,
+		Watermark: p.watermark,
+	}
+}
+
+func (p *planeRow) tileKey(col, row int) int {
+	return row*p.cols + col
 }
 
 // ChromaTileLedger records chroma plane tiles per render pass. Tiles are
@@ -129,7 +155,6 @@ type ChromaTileLedger struct {
 	limits LedgerConfig
 
 	mu     sync.Mutex
-	seq    uint64
 	planes map[string]*planeRow
 	stats  LedgerStats
 }
@@ -145,11 +170,21 @@ func NewChromaTileLedger(cfg LedgerConfig) *ChromaTileLedger {
 // ApplyLimits replaces the bounds of the ledger. Invalid bounds are rejected
 // with ErrInvalidArgument and the previous bounds are kept.
 func (l *ChromaTileLedger) ApplyLimits(cfg LedgerConfig) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if cfg.MaxPlanes <= 0 || cfg.MaxClaimsPerPass <= 0 ||
+		cfg.MaxSpansPerPlane <= 0 || cfg.MaxScanPerSeal <= 0 {
+		l.stats.Rejected++
+		return ErrInvalidArgument
+	}
+	l.limits = cfg
+	return nil
 }
 
 // Limits returns the bounds the ledger was built with.
 func (l *ChromaTileLedger) Limits() LedgerConfig {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.limits
 }
 
@@ -157,27 +192,97 @@ func (l *ChromaTileLedger) Limits() LedgerConfig {
 // identifier must be non-empty, both dimensions must be positive, the
 // identifier must be unused and the plane capacity must not be exhausted.
 func (l *ChromaTileLedger) BindPlane(id string, cols, rows int) (PlaneView, error) {
-	return PlaneView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if id == "" || cols <= 0 || rows <= 0 {
+		l.stats.Rejected++
+		return PlaneView{}, ErrInvalidArgument
+	}
+	if _, ok := l.planes[id]; ok {
+		l.stats.Rejected++
+		return PlaneView{}, ErrPlaneExists
+	}
+	if len(l.planes) >= l.limits.MaxPlanes {
+		l.stats.Rejected++
+		return PlaneView{}, ErrPlaneCap
+	}
+	plane := &planeRow{
+		id:      id,
+		cols:    cols,
+		rows:    rows,
+		claimed: make(map[int]struct{}),
+	}
+	l.planes[id] = plane
+	l.stats.Planes++
+	return plane.snapshot(), nil
 }
 
 // UnbindPlane drops one bound plane with its claims and spans.
 func (l *ChromaTileLedger) UnbindPlane(id string) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	plane, ok := l.planes[id]
+	if !ok {
+		l.stats.Rejected++
+		return ErrPlaneMissing
+	}
+	delete(l.planes, id)
+	l.stats.Planes--
+	l.stats.Spans -= len(plane.spans)
+	l.stats.Tiles -= plane.tiles
+	return nil
 }
 
 // ResizeGrid replaces the tile grid of one plane. The pending pass and the
 // retained spans are dropped while the watermark and the last sealed pass are
 // kept.
 func (l *ChromaTileLedger) ResizeGrid(id string, cols, rows int) (PlaneView, error) {
-	return PlaneView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	plane, ok := l.planes[id]
+	if !ok {
+		l.stats.Rejected++
+		return PlaneView{}, ErrPlaneMissing
+	}
+	if cols <= 0 || rows <= 0 {
+		l.stats.Rejected++
+		return PlaneView{}, ErrInvalidArgument
+	}
+	l.stats.Spans -= len(plane.spans)
+	l.stats.Tiles -= plane.tiles
+	plane.cols = cols
+	plane.rows = rows
+	plane.openPass = 0
+	plane.claims = nil
+	plane.spans = nil
+	plane.claimed = make(map[int]struct{})
+	plane.tiles = 0
+	return plane.snapshot(), nil
 }
 
 // PlaneInfo reports the public view of one plane.
 func (l *ChromaTileLedger) PlaneInfo(id string) (PlaneView, bool) {
-	return PlaneView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	plane, ok := l.planes[id]
+	if !ok {
+		return PlaneView{}, false
+	}
+	return plane.snapshot(), true
 }
 
 // ListPlanes reports every bound plane ordered by identifier.
 func (l *ChromaTileLedger) ListPlanes() []PlaneView {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ids := make([]string, 0, len(l.planes))
+	for id := range l.planes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	views := make([]PlaneView, 0, len(ids))
+	for _, id := range ids {
+		views = append(views, l.planes[id].snapshot())
+	}
+	return views
 }
