@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the host key rotation ledger.
 var (
@@ -115,13 +112,15 @@ type hostEntry struct {
 // seals it into a new generation and checks client offers against the current
 // primary or the staged candidate.
 type HostKeyRotationLedger struct {
-	limits  RotationLimits
-	mu      sync.Mutex
-	seq     uint64
-	hosts   map[string]*hostEntry
-	windows map[string]*WindowView
-	pins    map[string]*ClientPin
-	order   []string
+	limits      RotationLimits
+	mu          sync.Mutex
+	seq         uint64
+	hosts       map[string]*hostEntry
+	windows     map[string]*WindowView
+	pins        map[string]map[string]*ClientPin
+	order       []string
+	windowOrder []string
+	openWindows int
 }
 
 // NewHostKeyRotationLedger builds an empty ledger with the given bounds.
@@ -130,60 +129,166 @@ func NewHostKeyRotationLedger(limits RotationLimits) *HostKeyRotationLedger {
 		limits:  limits,
 		hosts:   make(map[string]*hostEntry),
 		windows: make(map[string]*WindowView),
-		pins:    make(map[string]*ClientPin),
+		pins:    make(map[string]map[string]*ClientPin),
 	}
 }
 
 // ApplyLimits replaces the bounds of the ledger. Every bound must be positive;
 // a rejected update leaves the previous bounds in place.
 func (l *HostKeyRotationLedger) ApplyLimits(limits RotationLimits) error {
-	return errNotImplemented
+	if !validRotationLimits(limits) {
+		return ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limits = limits
+	return nil
 }
 
 // Limits returns the bounds the ledger was built with.
 func (l *HostKeyRotationLedger) Limits() RotationLimits {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.limits
 }
 
 // EnrollHost starts tracking one SSH host at generation one.
 func (l *HostKeyRotationLedger) EnrollHost(host string) (HostView, error) {
-	return HostView{}, errNotImplemented
+	if host == "" {
+		return HostView{}, ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, exists := l.hosts[host]; exists {
+		return HostView{}, ErrHostExists
+	}
+	if len(l.hosts) >= l.limits.MaxHosts {
+		return HostView{}, ErrHostCap
+	}
+	entry := &hostEntry{
+		keys: make(map[string]*KeyView),
+		view: HostView{
+			Host:       host,
+			Generation: 1,
+			State:      HostEnrolled,
+		},
+	}
+	l.hosts[host] = entry
+	l.order = append(l.order, host)
+	return entry.view, nil
 }
 
 // HostOf returns the public view of one enrolled host.
 func (l *HostKeyRotationLedger) HostOf(host string) (HostView, bool) {
-	return HostView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.hosts[host]
+	if !ok {
+		return HostView{}, false
+	}
+	return entry.view, true
 }
 
 // Hosts lists every enrolled host in enrollment order.
 func (l *HostKeyRotationLedger) Hosts() []HostView {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	views := make([]HostView, 0, len(l.order))
+	for _, host := range l.order {
+		views = append(views, l.hosts[host].view)
+	}
+	return views
 }
 
 // RetireHost retires one host and removes it from offer verification.
 func (l *HostKeyRotationLedger) RetireHost(host string) (HostView, error) {
-	return HostView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.hosts[host]
+	if !ok {
+		return HostView{}, ErrHostUnknown
+	}
+	if entry.view.State == HostRetired {
+		return HostView{}, ErrHostRetired
+	}
+	entry.view.State = HostRetired
+	return entry.view, nil
 }
 
 // OfferKey records one candidate host key under the host's current generation.
 // The first key offered to a host becomes its primary key.
 func (l *HostKeyRotationLedger) OfferKey(host, fingerprint string) (KeyView, error) {
-	return KeyView{}, errNotImplemented
+	if host == "" || fingerprint == "" {
+		return KeyView{}, ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.hosts[host]
+	if !ok {
+		return KeyView{}, ErrHostUnknown
+	}
+	if entry.view.State == HostRetired {
+		return KeyView{}, ErrHostRetired
+	}
+	if _, exists := entry.keys[fingerprint]; exists {
+		return KeyView{}, ErrKeyExists
+	}
+	if len(entry.order) >= l.limits.MaxKeysPerHost {
+		return KeyView{}, ErrKeyCap
+	}
+	state := KeyOffered
+	if entry.view.Primary == "" {
+		state = KeyPrimary
+	}
+	key := &KeyView{
+		Host:        host,
+		Fingerprint: fingerprint,
+		Generation:  entry.view.Generation,
+		State:       state,
+	}
+	entry.order = append(entry.order, fingerprint)
+	entry.keys[fingerprint] = key
+	if state == KeyPrimary {
+		entry.view.Primary = fingerprint
+	}
+	return *key, nil
 }
 
 // KeyOf returns the public view of one host key.
 func (l *HostKeyRotationLedger) KeyOf(host, fingerprint string) (KeyView, bool) {
-	return KeyView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.hosts[host]
+	if !ok {
+		return KeyView{}, false
+	}
+	key, ok := entry.keys[fingerprint]
+	if !ok {
+		return KeyView{}, false
+	}
+	return *key, true
 }
 
 // KeysOf lists the keys of one host in offer order.
 func (l *HostKeyRotationLedger) KeysOf(host string) []KeyView {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.hosts[host]
+	if !ok {
+		return nil
+	}
+	keys := make([]KeyView, 0, len(entry.order))
+	for _, fingerprint := range entry.order {
+		keys = append(keys, *entry.keys[fingerprint])
+	}
+	return keys
 }
 
 // HostCount reports how many hosts are enrolled.
 func (l *HostKeyRotationLedger) HostCount() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.hosts)
 }
 
 // validRotationLimits reports whether the bounds are usable.
@@ -193,4 +298,10 @@ func validRotationLimits(limits RotationLimits) bool {
 		limits.MaxOpenWindows > 0 &&
 		limits.MaxOverlap > 0 &&
 		limits.MaxComparePerVerify > 0
+}
+
+// nextWindowID mints a process-unique identifier for one rotation window.
+func (l *HostKeyRotationLedger) nextWindowID() string {
+	l.seq++
+	return fmt.Sprintf("window-%d", l.seq)
 }
