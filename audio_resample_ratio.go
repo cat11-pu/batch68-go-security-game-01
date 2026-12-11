@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the rate bridge.
 var (
@@ -101,10 +98,23 @@ type BridgeStats struct {
 	Compares   int64 `json:"compares"`
 }
 
-// domainRow keeps converter membership of one clock domain.
+// domainEdge is one directed converter edge stored on its source domain.
+type domainEdge struct {
+	converterID string
+	sinkDomain  string
+}
+
+// domainRow keeps the visible clock-domain state and its outbound edges.
 type domainRow struct {
-	view       DomainView
-	converters map[string]bool
+	view  DomainView
+	edges []domainEdge
+}
+
+// converterRow keeps the step bookkeeping of one converter.
+type converterRow struct {
+	view      ConverterView
+	lastBlock int
+	pending   *StepView
 }
 
 // RateBridge adapts rates between registered clock domains. A converter step
@@ -119,13 +129,6 @@ type RateBridge struct {
 	stats      BridgeStats
 }
 
-// converterRow keeps the step bookkeeping of one converter.
-type converterRow struct {
-	view      ConverterView
-	lastBlock int
-	pending   *StepView
-}
-
 // NewRateBridge builds an empty bridge with the given bounds.
 func NewRateBridge(limits BridgeLimits) *RateBridge {
 	return &RateBridge{
@@ -135,43 +138,158 @@ func NewRateBridge(limits BridgeLimits) *RateBridge {
 	}
 }
 
+func validBridgeLimits(limits BridgeLimits) bool {
+	return limits.MaxDomains > 0 &&
+		limits.MaxConverters > 0 &&
+		limits.MaxDriftPPM >= 0 &&
+		limits.MaxSlipPerStep >= 0 &&
+		limits.MaxComparePerStep > 0
+}
+
 // ApplyLimits replaces the bounds without discarding registered domains.
 func (b *RateBridge) ApplyLimits(limits BridgeLimits) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !validBridgeLimits(limits) {
+		return ErrInvalidLimits
+	}
+	b.limits = limits
+	return nil
 }
 
 // Limits returns the bounds the bridge was built with.
 func (b *RateBridge) Limits() BridgeLimits {
-	return BridgeLimits{}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.limits
 }
 
 // RegisterDomain records one clock domain at its nominal rate and epoch one.
 func (b *RateBridge) RegisterDomain(id string, nominalHz int) (DomainView, error) {
-	return DomainView{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if id == "" {
+		return DomainView{}, ErrInvalidArgument
+	}
+	if nominalHz <= 0 {
+		return DomainView{}, ErrRateInvalid
+	}
+	if _, exists := b.domains[id]; exists {
+		return DomainView{}, ErrDomainExists
+	}
+	if len(b.domains) >= b.limits.MaxDomains {
+		b.stats.Rejected++
+		return DomainView{}, ErrDomainCapacity
+	}
+
+	row := &domainRow{view: DomainView{
+		DomainID:  id,
+		NominalHz: nominalHz,
+		Epoch:     1,
+	}}
+	b.domains[id] = row
+	b.stats.Registers++
+	return row.view, nil
 }
 
 // RetireDomain removes one clock domain that is not used by any converter.
 func (b *RateBridge) RetireDomain(id string) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.domains[id]
+	if !exists {
+		return ErrDomainMissing
+	}
+	if row.view.Converters != 0 {
+		return ErrDomainBusy
+	}
+	delete(b.domains, id)
+	return nil
 }
 
 // DomainInfo reports the public view of one clock domain.
 func (b *RateBridge) DomainInfo(id string) (DomainView, bool) {
-	return DomainView{}, false
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.domains[id]
+	if !exists {
+		return DomainView{}, false
+	}
+	return row.view, true
 }
 
 // ListDomains reports every domain ordered by identifier.
 func (b *RateBridge) ListDomains() []DomainView {
-	return nil
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	ids := make([]string, 0, len(b.domains))
+	for id := range b.domains {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	views := make([]DomainView, 0, len(ids))
+	for _, id := range ids {
+		views = append(views, b.domains[id].view)
+	}
+	return views
 }
 
 // SetNominalRate changes the nominal rate of one clock domain.
 func (b *RateBridge) SetNominalRate(id string, nominalHz int) (DomainView, error) {
-	return DomainView{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.domains[id]
+	if !exists {
+		return DomainView{}, ErrDomainMissing
+	}
+	if nominalHz <= 0 {
+		return DomainView{}, ErrRateInvalid
+	}
+	row.view.NominalHz = nominalHz
+	return row.view, nil
 }
 
-// MeasureDrift records the measured drift of one clock domain in parts per
-// million.
-func (b *RateBridge) MeasureDrift(id string, driftPPM int) (DomainView, error) {
-	return DomainView{}, errNotImplemented
+// hasPathLocked reports whether a directed path from from to target exists.
+// The caller must hold b.mu.
+func (b *RateBridge) hasPathLocked(from, target string) bool {
+	if from == target {
+		return true
+	}
+
+	visited := make(map[string]struct{})
+	stack := make([]string, 0, 16)
+	visited[from] = struct{}{}
+	stack = append(stack, from)
+
+	for len(stack) > 0 {
+		current := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		row := b.domains[current]
+		if row == nil {
+			continue
+		}
+		for _, edge := range row.edges {
+			if edge.sinkDomain == target {
+				return true
+			}
+			if _, seen := visited[edge.sinkDomain]; !seen {
+				visited[edge.sinkDomain] = struct{}{}
+				stack = append(stack, edge.sinkDomain)
+			}
+		}
+	}
+	return false
+}
+
+func absoluteInt64(value int) int64 {
+	if value < 0 {
+		return int64(-value)
+	}
+	return int64(value)
 }
