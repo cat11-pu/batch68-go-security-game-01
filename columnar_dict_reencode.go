@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"strconv"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the column compactor.
 var (
@@ -52,6 +49,87 @@ const (
 	PlanApplied  = "applied"
 	PlanAborted  = "aborted"
 )
+
+type columnState uint8
+
+const (
+	columnStateOpen columnState = iota
+	columnStateCompacting
+)
+
+func (state columnState) public() string {
+	if state == columnStateCompacting {
+		return ColumnCompacting
+	}
+	return ColumnOpen
+}
+
+func columnStateFromPublic(state string) columnState {
+	if state == ColumnCompacting {
+		return columnStateCompacting
+	}
+	return columnStateOpen
+}
+
+type pageState uint8
+
+const (
+	pageStateRaw pageState = iota
+	pageStatePlanned
+	pageStateEncoded
+)
+
+func (state pageState) public() string {
+	switch state {
+	case pageStatePlanned:
+		return PagePlanned
+	case pageStateEncoded:
+		return PageEncoded
+	default:
+		return PageRaw
+	}
+}
+
+func pageStateFromPublic(state string) pageState {
+	switch state {
+	case PagePlanned:
+		return pageStatePlanned
+	case PageEncoded:
+		return pageStateEncoded
+	default:
+		return pageStateRaw
+	}
+}
+
+type planState uint8
+
+const (
+	planStateBuilding planState = iota
+	planStateApplied
+	planStateAborted
+)
+
+func (state planState) public() string {
+	switch state {
+	case planStateApplied:
+		return PlanApplied
+	case planStateAborted:
+		return PlanAborted
+	default:
+		return PlanBuilding
+	}
+}
+
+func planStateFromPublic(state string) planState {
+	switch state {
+	case PlanApplied:
+		return planStateApplied
+	case PlanAborted:
+		return planStateAborted
+	default:
+		return planStateBuilding
+	}
+}
 
 // StoreLimits bounds one column compactor.
 type StoreLimits struct {
@@ -121,96 +199,122 @@ type StoreStats struct {
 // ColumnCompactor collects raw pages per column, builds one compaction plan for
 // the whole column and rewrites every planned page against the plan codebook.
 type ColumnCompactor struct {
-	cfg     StoreLimits
-	mu      sync.Mutex
-	seq     uint64
-	columns map[string]*columnEntry
-	pages   map[string]*pageEntry
-	plans   map[string]*planEntry
-	stats   StoreStats
+	cfg        StoreLimits
+	mu         sync.Mutex
+	seq        uint64
+	columns    map[string]*columnEntry
+	pages      map[string]*pageEntry
+	plans      map[string]*planEntry
+	pageCodes  map[string][]int32
+	codeOrders map[string][]*CodeEntry
+	stats      StoreStats
 }
 
-// columnEntry is one column and the bookkeeping that is not part of its public
-// view.
 type columnEntry struct {
-	view    ColumnView
-	planID  string
-	entries map[string]*CodeEntry
+	pageIDs       []string
+	entries       map[string]*CodeEntry
+	baseVersion   uint64
+	values        int64
+	pending       int
+	activePlanSeq uint64
+	state         columnState
 }
 
-// pageEntry is one page and the bookkeeping that is not part of its public
-// view.
 type pageEntry struct {
-	view   PageView
-	values []string
-	prior  string
+	columnID    string
+	values      []string
+	baseVersion uint64
+	planSeq     uint64
+	state       pageState
+	wasEncoded  bool
 }
 
-// planEntry is one compaction plan and the bookkeeping that is not part of its
-// public view.
 type planEntry struct {
-	view    PlanView
-	entries map[string]*CodeEntry
-	pages   []string
+	columnID string
+	pages    []string
+	values   []string
+	seq      uint64
+	version  uint64
+	state    planState
 }
 
 // NewColumnCompactor builds an empty compactor with the given bounds.
 func NewColumnCompactor(limits StoreLimits) *ColumnCompactor {
 	return &ColumnCompactor{
-		cfg:     limits,
-		seq:     1,
-		columns: make(map[string]*columnEntry),
-		pages:   make(map[string]*pageEntry),
-		plans:   make(map[string]*planEntry),
+		cfg:        limits,
+		seq:        1,
+		columns:    make(map[string]*columnEntry),
+		pages:      make(map[string]*pageEntry),
+		plans:      make(map[string]*planEntry),
+		pageCodes:  make(map[string][]int32),
+		codeOrders: make(map[string][]*CodeEntry),
 	}
 }
 
-// ApplyLimits replaces the bounds of the compactor. Invalid bounds leave the
-// previous limits untouched.
-func (c *ColumnCompactor) ApplyLimits(limits StoreLimits) error {
-	return errNotImplemented
+func validLimits(limits StoreLimits) bool {
+	return limits.MaxColumns > 0 &&
+		limits.MaxPages > 0 &&
+		limits.MaxValuesPerPage > 0 &&
+		limits.MaxCodebookValues > 0 &&
+		limits.MaxPendingPages > 0
 }
 
-// Limits reports the bounds the compactor currently uses.
-func (c *ColumnCompactor) Limits() StoreLimits {
-	return StoreLimits{}
+func planIDForSeq(seq uint64) string {
+	return "plan-" + strconv.FormatUint(seq, 10)
 }
 
-// ColumnIDs lists every column known to the compactor.
-func (c *ColumnCompactor) ColumnIDs() []string {
-	return nil
+func (column *columnEntry) viewFor(columnID string) ColumnView {
+	return ColumnView{
+		ColumnID:    columnID,
+		BaseVersion: column.baseVersion,
+		State:       column.state.public(),
+		Pages:       len(column.pageIDs),
+		Pending:     column.pending,
+		Codes:       len(column.entries),
+		Values:      column.values,
+	}
 }
 
-// PageCount reports how many pages exist across every column.
-func (c *ColumnCompactor) PageCount() int {
-	return 0
+func (page *pageEntry) viewFor(pageID string) PageView {
+	planID := ""
+	if page.planSeq != 0 {
+		planID = planIDForSeq(page.planSeq)
+	}
+	return PageView{
+		PageID:      pageID,
+		ColumnID:    page.columnID,
+		Rows:        len(page.values),
+		State:       page.state.public(),
+		BaseVersion: page.baseVersion,
+		PlanID:      planID,
+	}
 }
 
-// PendingCount reports how many pages wait for a plan to be applied or
-// aborted.
-func (c *ColumnCompactor) PendingCount() int {
-	return 0
+func (plan *planEntry) viewFor(planID string) PlanView {
+	return PlanView{
+		PlanID:   planID,
+		ColumnID: plan.columnID,
+		Version:  plan.version,
+		Pages:    len(plan.pages),
+		Codes:    len(plan.values),
+		State:    plan.state.public(),
+	}
 }
 
-// Stats reports the counters of the compactor.
-func (c *ColumnCompactor) Stats() StoreStats {
-	return StoreStats{}
+func cloneStrings(values []string) []string {
+	if values == nil {
+		return nil
+	}
+	cloned := make([]string, len(values))
+	copy(cloned, values)
+	return cloned
 }
 
-// SealStore exports an opaque byte string that carries columns, raw page
-// values, codebooks, plan membership, versions and counters. The encoding is
-// not part of the API contract.
-func (c *ColumnCompactor) SealStore() ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// OpenStore replaces the compactor state with a sealed payload after validating
-// the complete payload. A malformed payload leaves the compactor untouched.
-func (c *ColumnCompactor) OpenStore(data []byte) error {
-	return errNotImplemented
-}
-
-// Validate checks that columns, pages, plans, codebooks and counters agree.
-func (c *ColumnCompactor) Validate() error {
-	return errNotImplemented
+func cloneInt32s(values []int32) []int32 {
+	if values == nil {
+		return nil
+	}
+	cloned := make([]int32, len(values))
+	copy(cloned, values)
+	return cloned
 }
