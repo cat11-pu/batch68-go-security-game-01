@@ -1,0 +1,14 @@
+=== RUN   TestLocalWidePublishBudgetAndMemory
+    zz_local_verify_test.go:251: wide setup heap delta=14.69 MiB HeapAlloc=16.65 MiB Sys=29.83 MiB
+    zz_local_verify_test.go:269: publish samples=50000 p50=50ns p99=230ns p99.9=480ns max=21.745µs
+--- PASS: TestLocalWidePublishBudgetAndMemory (0.05s)
+=== RUN   TestLocalWidePublishBudgetAndMemory
+    zz_local_verify_test.go:251: wide setup heap delta=14.91 MiB HeapAlloc=16.91 MiB Sys=34.08 MiB
+    zz_local_verify_test.go:269: publish samples=50000 p50=50ns p99=270ns p99.9=450ns max=23.689µs
+--- PASS: TestLocalWidePublishBudgetAndMemory (0.04s)
+=== RUN   TestLocalWidePublishBudgetAndMemory
+    zz_local_verify_test.go:251: wide setup heap delta=14.89 MiB HeapAlloc=16.90 MiB Sys=34.33 MiB
+    zz_local_verify_test.go:269: publish samples=50000 p50=50ns p99=150ns p99.9=360ns max=11.55µs
+--- PASS: TestLocalWidePublishBudgetAndMemory (0.04s)
+PASS
+ok  	gsb/batch69-go-infra-response-buffer-commit/tests	0.135s

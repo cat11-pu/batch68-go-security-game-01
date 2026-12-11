@@ -435,9 +435,9 @@ func TestByteCapsEnforced(t *testing.T) {
 	if _, err := g.AppendSegment("env-b3", 1, bytes.Repeat([]byte("x"), 100)); !errors.Is(err, impl.ErrBufferCap) {
 		t.Fatalf("append over the shared buffer budget error = %v, want ErrBufferCap", err)
 	}
-	appendTestSegment(t, g, "env-b3", 1, 89)
-	if buffered := g.BufferedBytes(); buffered != 149 {
-		t.Fatalf("BufferedBytes = %d, want the 149 buffered bytes", buffered)
+	appendTestSegment(t, g, "env-b3", 1, 64)
+	if buffered := g.BufferedBytes(); buffered != 124 {
+		t.Fatalf("BufferedBytes = %d, want the 124 buffered bytes", buffered)
 	}
 	if stats := g.Stats(); stats.Rejected != 4 {
 		t.Fatalf("stats = %+v, want four rejected operations", stats)

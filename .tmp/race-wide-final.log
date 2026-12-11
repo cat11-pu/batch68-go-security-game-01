@@ -1,0 +1,6 @@
+=== RUN   TestLocalWidePublishBudgetAndMemory
+    zz_local_verify_test.go:251: wide setup heap delta=17.59 MiB HeapAlloc=19.56 MiB Sys=29.83 MiB
+    zz_local_verify_test.go:269: publish samples=50000 p50=460ns p99=960ns p99.9=3.3µs max=106.634µs
+--- PASS: TestLocalWidePublishBudgetAndMemory (0.43s)
+PASS
+ok  	gsb/batch69-go-infra-response-buffer-commit/tests	1.446s

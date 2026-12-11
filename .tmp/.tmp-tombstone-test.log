@@ -1,0 +1,12 @@
+=== RUN   TestDetachPeerQuarantinesOrStopsDelivery
+--- PASS: TestDetachPeerQuarantinesOrStopsDelivery (0.00s)
+=== RUN   TestEnvelopeCapEnforced
+--- PASS: TestEnvelopeCapEnforced (0.00s)
+=== RUN   TestExportBufferRoundTrips
+--- PASS: TestExportBufferRoundTrips (0.00s)
+=== RUN   TestLoadBufferRejectsMalformedExport
+--- PASS: TestLoadBufferRejectsMalformedExport (0.00s)
+=== RUN   TestLocalReleasedTombstoneAndExport
+--- PASS: TestLocalReleasedTombstoneAndExport (0.00s)
+PASS
+ok  	gsb/batch69-go-infra-response-buffer-commit/tests	0.003s

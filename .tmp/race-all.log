@@ -1,0 +1,5 @@
+--- FAIL: TestByteCapsEnforced (0.00s)
+    test_response_envelope_gate_test.go:438: AppendSegment("env-b3", 1, 89) failed: segment byte budget exhausted
+FAIL
+FAIL	gsb/batch69-go-infra-response-buffer-commit/tests	0.492s
+FAIL

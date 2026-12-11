@@ -1,0 +1,12 @@
+=== RUN   TestLocalDuplicatePublishOnlyOneWinsAndCursorStays
+--- PASS: TestLocalDuplicatePublishOnlyOneWinsAndCursorStays (0.00s)
+=== RUN   TestLocalDisconnectMismatchAndExportClosure
+--- PASS: TestLocalDisconnectMismatchAndExportClosure (0.00s)
+=== RUN   TestLocalNarrowInputs
+--- PASS: TestLocalNarrowInputs (0.00s)
+=== RUN   TestLocalWidePublishBudgetAndMemory
+    zz_local_verify_test.go:251: wide setup heap delta=14.67 MiB HeapAlloc=16.62 MiB Sys=30.15 MiB
+    zz_local_verify_test.go:269: publish samples=50000 p50=50ns p99=300ns p99.9=450ns max=29.981µs
+--- PASS: TestLocalWidePublishBudgetAndMemory (0.06s)
+PASS
+ok  	gsb/batch69-go-infra-response-buffer-commit/tests	0.069s
