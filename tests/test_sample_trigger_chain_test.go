@@ -188,7 +188,9 @@ func TestAdvanceSamplesLeavesFutureTrigger(t *testing.T) {
 	c := impl.NewTriggerChain(testChainConfig())
 	armTestTrack(t, c, "music", 48000)
 	addTestTrigger(t, c, "music", "early", 36000, 1, 500, 1)
-	addTestTrigger(t, c, "music", "late", 48000, 2, 500, 1)
+	// 48000 is the exclusive loop endpoint (rejected by AddTrigger); the
+	// future trigger must stay strictly inside the 48000-sample loop.
+	addTestTrigger(t, c, "music", "late", 47999, 2, 500, 1)
 	view, err := c.AdvanceSamples("music", 36000)
 	if err != nil {
 		t.Fatalf("AdvanceSamples failed: %v", err)
