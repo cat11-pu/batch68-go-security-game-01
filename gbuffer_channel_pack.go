@@ -3,12 +3,9 @@ package task
 import (
 	"encoding/json"
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the layout plane ledger.
 var (
@@ -69,6 +66,51 @@ type PlaneView struct {
 	Staged   bool
 }
 
+// planeRecord is the compact ledger-side plane. Position is implied by the
+// slice index and the pass identifier is implied by the owning pass, keeping
+// the resident footprint small when tens of thousands of passes are live.
+type planeRecord struct {
+	name   string
+	bits   int
+	offset int
+}
+
+// view expands one compact record into the public plane view.
+func (p planeRecord) view(passID string, position int, staged bool) PlaneView {
+	return PlaneView{
+		PassID:   passID,
+		Plane:    p.name,
+		Position: position,
+		Bits:     p.bits,
+		Offset:   p.offset,
+		Staged:   staged,
+	}
+}
+
+// planeRecords converts validated public views into compact ledger records.
+func planeRecords(views []PlaneView) []planeRecord {
+	if len(views) == 0 {
+		return nil
+	}
+	out := make([]planeRecord, len(views))
+	for i := range views {
+		out[i] = planeRecord{name: views[i].Plane, bits: views[i].Bits, offset: views[i].Offset}
+	}
+	return out
+}
+
+// planeViews expands a compact ledger slice into public views.
+func planeViews(passID string, records []planeRecord, staged bool) []PlaneView {
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]PlaneView, len(records))
+	for i := range records {
+		out[i] = records[i].view(passID, i, staged)
+	}
+	return out
+}
+
 // LayoutView is one committed layout. Compared is the number of plane records
 // inspected by the commit and never exceeds MaxComparePerCommit.
 type LayoutView struct {
@@ -106,12 +148,80 @@ type LayoutPlaneLedger struct {
 }
 
 // passRecord keeps the working draft, the active layout and the pins of one
-// render pass.
+// render pass. A pass view is derived from these fields so it can never drift
+// away from the layout it describes.
 type passRecord struct {
-	view   PassView
-	draft  []PlaneView
-	active []PlaneView
-	pins   int
+	planeLimit int
+	generation uint64
+	draft      []planeRecord
+	active     []planeRecord
+	pins       int
+	compared   int
+}
+
+// stage reports the lifecycle stage implied by the active layout and pins.
+func (p *passRecord) stage() string {
+	if p.pins > 0 {
+		return PassPinned
+	}
+	if p.generation > 0 {
+		return PassActive
+	}
+	return PassDrafting
+}
+
+// view builds the current public view of a pass.
+func (p *passRecord) view(id string) PassView {
+	total := 0
+	for i := range p.active {
+		total += p.active[i].bits
+	}
+	return PassView{
+		PassID:           id,
+		Stage:            p.stage(),
+		LayoutGeneration: p.generation,
+		PlaneLimit:       p.planeLimit,
+		DraftPlanes:      len(p.draft),
+		ActivePlanes:     len(p.active),
+		TotalBits:        total,
+		Pins:             p.pins,
+	}
+}
+
+// layoutView builds the public view of the active layout.
+func (p *passRecord) layoutView(id string) LayoutView {
+	total := 0
+	for i := range p.active {
+		total += p.active[i].bits
+	}
+	return LayoutView{
+		PassID:     id,
+		Generation: p.generation,
+		Planes:     len(p.active),
+		TotalBits:  total,
+		Pins:       p.pins,
+		Compared:   p.compared,
+	}
+}
+
+// draftIndex finds one plane in the working draft.
+func (p *passRecord) draftIndex(name string) (int, bool) {
+	for i := range p.draft {
+		if p.draft[i].name == name {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// activeIndex finds one plane in the active layout.
+func (p *passRecord) activeIndex(name string) (int, bool) {
+	for i := range p.active {
+		if p.active[i].name == name {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 // NewLayoutPlaneLedger builds an empty ledger with the given bounds.
@@ -122,66 +232,30 @@ func NewLayoutPlaneLedger(limits LayoutLimits) *LayoutPlaneLedger {
 	}
 }
 
-// ApplyLimits replaces the bounds of the ledger. Invalid bounds are rejected
-// and leave the current bounds untouched.
-func (l *LayoutPlaneLedger) ApplyLimits(limits LayoutLimits) error {
-	return errNotImplemented
+// RecomputeOffsets renumbers one plane slice and rewrites every offset from
+// the summed bit widths of the preceding planes.
+func recomputeOffsets(planes []planeRecord) {
+	offset := 0
+	for i := range planes {
+		planes[i].offset = offset
+		offset += planes[i].bits
+	}
 }
 
-// Limits returns the bounds the ledger was built with.
-func (l *LayoutPlaneLedger) Limits() LayoutLimits {
-	return LayoutLimits{}
-}
-
-// OpenPass starts one render pass with the given plane limit.
-func (l *LayoutPlaneLedger) OpenPass(id string, planes int) (PassView, error) {
-	return PassView{}, errNotImplemented
-}
-
-// ClosePass drops one render pass together with its draft and active layouts.
-func (l *LayoutPlaneLedger) ClosePass(id string) error {
-	return errNotImplemented
-}
-
-// PassInfo returns the public view of one render pass.
-func (l *LayoutPlaneLedger) PassInfo(id string) (PassView, bool) {
-	return PassView{}, false
-}
-
-// ListPasses returns the public view of every render pass in identifier order.
-func (l *LayoutPlaneLedger) ListPasses() []PassView {
-	return nil
-}
-
-// PlaneInfo returns one staged or active plane. Staged distinguishes a draft
-// plane from an active layout plane.
-func (l *LayoutPlaneLedger) PlaneInfo(id, plane string) (PlaneView, bool) {
-	return PlaneView{}, false
-}
-
-// DraftPlanes returns the staged planes of one pass in layout order.
-func (l *LayoutPlaneLedger) DraftPlanes(id string) ([]PlaneView, error) {
-	return nil, errNotImplemented
-}
-
-// ActiveLayout returns the committed layout of one pass.
-func (l *LayoutPlaneLedger) ActiveLayout(id string) (LayoutView, bool) {
-	return LayoutView{}, false
-}
-
-// LayoutGeneration reports the committed layout generation of one pass.
-func (l *LayoutPlaneLedger) LayoutGeneration(id string) (uint64, bool) {
-	return 0, false
-}
-
-// TotalBits reports the summed bit width of the active layout of one pass.
-func (l *LayoutPlaneLedger) TotalBits(id string) (int, bool) {
-	return 0, false
-}
-
-// Stats reports the counters of the ledger.
-func (l *LayoutPlaneLedger) Stats() LayoutStats {
-	return LayoutStats{}
+// sameLayout reports whether two plane slices describe the same layout. The
+// Staged marker is presentation state and is deliberately ignored.
+func sameLayout(a, b []planeRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].name != b[i].name ||
+			a[i].bits != b[i].bits ||
+			a[i].offset != b[i].offset {
+			return false
+		}
+	}
+	return true
 }
 
 // layoutSnapshot is the internal form sealed inside the frozen payload.
@@ -194,10 +268,19 @@ type layoutSnapshot struct {
 // passSnapshot is the frozen state of one render pass, including its draft and
 // active planes and its pin count.
 type passSnapshot struct {
-	View   PassView
-	Draft  []PlaneView
-	Active []PlaneView
-	Pins   int
+	View     PassView
+	Draft    []PlaneView
+	Active   []PlaneView
+	Pins     int
+	Compared int
+}
+
+// sealedLayout wraps the snapshot with a digest so any byte-level corruption
+// of a sealed payload is rejected before it can reach a live ledger.
+type sealedLayout struct {
+	Version  int             `json:"version"`
+	Checksum string          `json:"checksum"`
+	Payload  json.RawMessage `json:"payload"`
 }
 
 // marshalLayoutSnapshot encodes the payload that SealState seals.
@@ -212,4 +295,15 @@ func validLayoutLimits(limits LayoutLimits) bool {
 		limits.MaxPins > 0 &&
 		limits.MaxBitsPerPlane > 0 &&
 		limits.MaxComparePerCommit > 0
+}
+
+// sortPassIDs returns the pass identifiers in a stable order for sealing and
+// listing.
+func (l *LayoutPlaneLedger) sortPassIDs() []string {
+	ids := make([]string, 0, len(l.passes))
+	for id := range l.passes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
