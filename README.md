@@ -4,7 +4,7 @@
 
 - 模块路径：`gsb/batch69-go-game-meshlet-cluster-cull`
 - 包名：`task`
-- 实现文件：`cluster_cut_planner.go`
+- 实现文件：`cluster_cut_planner.go`（注册、层级、选取、剔除与重置）、`cut_ledger_codec.go`（切分账导出、全量校验与原子载入）
 - 核心类型：`ClusterCutPlanner`
 - 用例目录：`tests/`
 
