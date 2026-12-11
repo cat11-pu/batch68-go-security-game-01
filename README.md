@@ -22,7 +22,7 @@ NAT 端口表把绑定表与端口位图放在同一份共享状态里。绑定�
 
 ## 对外方法
 
-`NewNATPortBinding` 返回可用对象；`Config`、`Generation`、`Ticks`、`PortCount`、`Bindings`、`FreePorts`、`Binding`、`BindingsOn`、`PortBitmap`、`PendingBinds`、`Checkpoints`、`Summary`、`Stats`、`LastBind`、`LastForward`、`LastExpire` 只读当前状态；`Configure`、`Bind`、`Allocate`、`BeginBind`、`CommitBind`、`AbortBind`、`Release`、`Forward`、`Advance`、`Checkpoint`、`Snapshot`、`Restore`、`Validate` 在桩状态下返回未实现错误。
+`NewNATPortBinding` 返回可用对象；`Config`、`Generation`、`Ticks`、`PortCount`、`Bindings`、`FreePorts`、`Binding`、`BindingsOn`、`PortBitmap`、`PendingBinds`、`Checkpoints`、`Summary`、`Stats`、`LastBind`、`LastForward`、`LastExpire` 只读当前状态；`Configure`、`Bind`、`Allocate`、`BeginBind`、`CommitBind`、`AbortBind`、`Release`、`Forward`、`Advance`、`Checkpoint`、`Snapshot`、`Restore`、`Validate` 实现端口表的配置、绑定生命周期、转发、过期、检查点与快照恢复。
 
 ## 运行
 
@@ -35,4 +35,4 @@ go vet ./...
 go test ./... -count=1 -v
 ```
 
-桩状态下 15 条用例全部失败（15 FAIL / 0 PASS / 0 SKIP），实现完成后应全部通过。
+当前 15 条用例全部通过。
