@@ -414,10 +414,12 @@ func TestLoadLedgerRejectsMalformed(t *testing.T) {
 }
 
 func TestConcurrentDistinctSessionFollows(t *testing.T) {
-	b := impl.NewReferralHopBroker(testBindLimits())
+	const workers = 8
+	limits := testBindLimits()
+	limits.MaxPrincipalsPerDirectory = workers
+	b := impl.NewReferralHopBroker(limits)
 	mustAnchor(t, b, "corp")
 	mustAnchor(t, b, "branch")
-	const workers = 8
 	sessions := make([]string, workers)
 	tickets := make([]string, workers)
 	for i := 0; i < workers; i++ {

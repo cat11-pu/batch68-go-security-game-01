@@ -1,7 +1,9 @@
 package task
 
 import (
+	"crypto/subtle"
 	"errors"
+	"fmt"
 	"sync"
 )
 
@@ -50,8 +52,8 @@ const (
 )
 
 // BindLimits bounds one referral hop broker. MaxHops is the hop budget granted
-// to each bind session, and MaxTickets caps continuation tickets that have been
-// minted but not consumed.
+// to each bind session, and MaxTickets caps continuation tickets that have
+// been minted but not consumed.
 type BindLimits struct {
 	MaxDirectories            int
 	MaxPrincipalsPerDirectory int
@@ -120,9 +122,12 @@ type directoryEntry struct {
 	openSessions int
 }
 
-// sessionEntry keeps one bind session and its outstanding tickets.
+// sessionEntry keeps one bind session and its chain location.
 type sessionEntry struct {
-	view SessionView
+	view            SessionView
+	originDirectory string
+	originDN        string
+	currentRevision int
 }
 
 // ticketEntry keeps one continuation ticket.
@@ -134,12 +139,14 @@ type ticketEntry struct {
 // directories. Every ticket is pinned to the target directory anchor revision
 // at mint time, and every session has a fixed hop budget.
 type ReferralHopBroker struct {
-	cfg         BindLimits
-	mu          sync.Mutex
-	seq         uint64
-	directories map[string]*directoryEntry
-	sessions    map[string]*sessionEntry
-	tickets     map[string]*ticketEntry
+	cfg                BindLimits
+	mu                 sync.Mutex
+	seq                uint64
+	directories        map[string]*directoryEntry
+	sessions           map[string]*sessionEntry
+	tickets            map[string]*ticketEntry
+	activeSessions     int
+	outstandingTickets int
 }
 
 // NewReferralHopBroker builds an empty broker with the given limits.
@@ -152,116 +159,547 @@ func NewReferralHopBroker(limits BindLimits) *ReferralHopBroker {
 	}
 }
 
-// ApplyLimits replaces the limits of the broker.
-func (b *ReferralHopBroker) ApplyLimits(limits BindLimits) error {
-	return errNotImplemented
+func validIdentifier(value string) bool {
+	return value != ""
 }
 
-// Limits returns the limits the broker was built with.
+func isClosedSession(state string) bool {
+	return state == SessionSettled || state == SessionAbandoned
+}
+
+func anchorViewLocked(directory *directoryEntry) AnchorView {
+	view := directory.view
+	view.Principals = len(directory.principals)
+	view.Sessions = directory.openSessions
+	return view
+}
+
+func (b *ReferralHopBroker) nextIDLocked(prefix string) string {
+	b.seq++
+	return fmt.Sprintf("%s-%012d", prefix, b.seq)
+}
+
+// ApplyLimits replaces the limits of the broker when every live count fits.
+func (b *ReferralHopBroker) ApplyLimits(limits BindLimits) error {
+	if !validBindLimits(limits) {
+		return ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if len(b.directories) > limits.MaxDirectories {
+		return ErrLimitsShrink
+	}
+
+	maxPrincipals := 0
+	for _, directory := range b.directories {
+		if count := len(directory.principals); count > maxPrincipals {
+			maxPrincipals = count
+		}
+	}
+	if maxPrincipals > limits.MaxPrincipalsPerDirectory {
+		return ErrLimitsShrink
+	}
+	if b.activeSessions > limits.MaxSessions {
+		return ErrLimitsShrink
+	}
+	if b.outstandingTickets > limits.MaxTickets {
+		return ErrLimitsShrink
+	}
+
+	maxHops := 0
+	for _, session := range b.sessions {
+		if session.view.Hops > maxHops {
+			maxHops = session.view.Hops
+		}
+	}
+	if maxHops > limits.MaxHops {
+		return ErrLimitsShrink
+	}
+
+	b.cfg = limits
+	return nil
+}
+
+// Limits returns the limits the broker was built with or last applied.
 func (b *ReferralHopBroker) Limits() BindLimits {
-	return BindLimits{}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cfg
 }
 
 // AnchorDirectory registers one directory root at anchor revision one.
 func (b *ReferralHopBroker) AnchorDirectory(id string) (AnchorView, error) {
-	return AnchorView{}, errNotImplemented
+	if !validIdentifier(id) {
+		return AnchorView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if _, exists := b.directories[id]; exists {
+		return AnchorView{}, ErrDirectoryExists
+	}
+	if len(b.directories) >= b.cfg.MaxDirectories {
+		return AnchorView{}, ErrDirectoryCap
+	}
+
+	directory := &directoryEntry{
+		view: AnchorView{
+			ID:       id,
+			Revision: 1,
+			State:    DirectoryAnchored,
+		},
+		principals: make(map[string]*principalEntry),
+	}
+	b.directories[id] = directory
+	return anchorViewLocked(directory), nil
 }
 
 // RotateAnchor advances the anchor revision of one directory.
 func (b *ReferralHopBroker) RotateAnchor(id string) (AnchorView, error) {
-	return AnchorView{}, errNotImplemented
+	if !validIdentifier(id) {
+		return AnchorView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	directory, ok := b.directories[id]
+	if !ok {
+		return AnchorView{}, ErrDirectoryUnknown
+	}
+	if directory.view.State == DirectoryRetired {
+		return AnchorView{}, ErrDirectoryRetired
+	}
+
+	directory.view.Revision++
+	return anchorViewLocked(directory), nil
 }
 
 // QuarantineDirectory stops new sessions and referral hops into one directory.
 func (b *ReferralHopBroker) QuarantineDirectory(id string) (AnchorView, error) {
-	return AnchorView{}, errNotImplemented
+	if !validIdentifier(id) {
+		return AnchorView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	directory, ok := b.directories[id]
+	if !ok {
+		return AnchorView{}, ErrDirectoryUnknown
+	}
+	if directory.view.State == DirectoryRetired {
+		return AnchorView{}, ErrDirectoryRetired
+	}
+
+	directory.view.State = DirectoryQuarantined
+	return anchorViewLocked(directory), nil
 }
 
 // RestoreDirectory returns one quarantined directory to service.
 func (b *ReferralHopBroker) RestoreDirectory(id string) (AnchorView, error) {
-	return AnchorView{}, errNotImplemented
+	if !validIdentifier(id) {
+		return AnchorView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	directory, ok := b.directories[id]
+	if !ok {
+		return AnchorView{}, ErrDirectoryUnknown
+	}
+	if directory.view.State == DirectoryRetired {
+		return AnchorView{}, ErrDirectoryRetired
+	}
+
+	directory.view.State = DirectoryAnchored
+	return anchorViewLocked(directory), nil
 }
 
 // RetireDirectory retires one directory permanently.
 func (b *ReferralHopBroker) RetireDirectory(id string) error {
-	return errNotImplemented
+	if !validIdentifier(id) {
+		return ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	directory, ok := b.directories[id]
+	if !ok {
+		return ErrDirectoryUnknown
+	}
+	directory.view.State = DirectoryRetired
+	return nil
 }
 
 // AnchorAt returns the public view of one directory anchor.
 func (b *ReferralHopBroker) AnchorAt(id string) (AnchorView, bool) {
-	return AnchorView{}, false
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	directory, ok := b.directories[id]
+	if !ok {
+		return AnchorView{}, false
+	}
+	return anchorViewLocked(directory), true
 }
 
 // EnrollPrincipal records one bindable principal under a directory.
 func (b *ReferralHopBroker) EnrollPrincipal(directory, dn, secret string) error {
-	return errNotImplemented
+	if !validIdentifier(directory) || !validIdentifier(dn) {
+		return ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	target, ok := b.directories[directory]
+	if !ok {
+		return ErrDirectoryUnknown
+	}
+	if target.view.State == DirectoryRetired {
+		return ErrDirectoryRetired
+	}
+	if _, exists := target.principals[dn]; exists {
+		return ErrPrincipalExists
+	}
+	if len(target.principals) >= b.cfg.MaxPrincipalsPerDirectory {
+		return ErrPrincipalCap
+	}
+
+	target.principals[dn] = &principalEntry{secret: secret, state: PrincipalEnrolled}
+	return nil
 }
 
 // LockPrincipal locks one principal against opening new bind sessions.
 func (b *ReferralHopBroker) LockPrincipal(directory, dn string) error {
-	return errNotImplemented
+	if !validIdentifier(directory) || !validIdentifier(dn) {
+		return ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	target, ok := b.directories[directory]
+	if !ok {
+		return ErrDirectoryUnknown
+	}
+	if target.view.State == DirectoryRetired {
+		return ErrDirectoryRetired
+	}
+	principal, ok := target.principals[dn]
+	if !ok {
+		return ErrPrincipalUnknown
+	}
+	principal.state = PrincipalLocked
+	return nil
 }
 
 // UnlockPrincipal clears the lock of one principal.
 func (b *ReferralHopBroker) UnlockPrincipal(directory, dn string) error {
-	return errNotImplemented
+	if !validIdentifier(directory) || !validIdentifier(dn) {
+		return ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	target, ok := b.directories[directory]
+	if !ok {
+		return ErrDirectoryUnknown
+	}
+	if target.view.State == DirectoryRetired {
+		return ErrDirectoryRetired
+	}
+	principal, ok := target.principals[dn]
+	if !ok {
+		return ErrPrincipalUnknown
+	}
+	principal.state = PrincipalEnrolled
+	return nil
 }
 
 // PrincipalState reports the state of one principal.
 func (b *ReferralHopBroker) PrincipalState(directory, dn string) (string, error) {
-	return "", errNotImplemented
+	if !validIdentifier(directory) || !validIdentifier(dn) {
+		return "", ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	target, ok := b.directories[directory]
+	if !ok {
+		return "", ErrDirectoryUnknown
+	}
+	principal, ok := target.principals[dn]
+	if !ok {
+		return "", ErrPrincipalUnknown
+	}
+	return principal.state, nil
 }
 
 // OpenSession validates one credential and opens a bind session with a fixed
 // hop budget.
 func (b *ReferralHopBroker) OpenSession(directory, dn, secret string) (SessionView, error) {
-	return SessionView{}, errNotImplemented
+	if !validIdentifier(directory) || !validIdentifier(dn) {
+		return SessionView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	target, ok := b.directories[directory]
+	if !ok {
+		return SessionView{}, ErrDirectoryUnknown
+	}
+	switch target.view.State {
+	case DirectoryRetired:
+		return SessionView{}, ErrDirectoryRetired
+	case DirectoryQuarantined:
+		return SessionView{}, ErrDirectoryQuarantined
+	}
+
+	principal, ok := target.principals[dn]
+	if !ok {
+		return SessionView{}, ErrPrincipalUnknown
+	}
+	if principal.state == PrincipalLocked {
+		return SessionView{}, ErrPrincipalLocked
+	}
+	if subtle.ConstantTimeCompare([]byte(principal.secret), []byte(secret)) != 1 {
+		return SessionView{}, ErrCredentialRejected
+	}
+	if b.activeSessions >= b.cfg.MaxSessions {
+		return SessionView{}, ErrSessionCap
+	}
+
+	sessionID := b.nextIDLocked("session")
+	session := &sessionEntry{
+		view: SessionView{
+			ID:        sessionID,
+			Directory: directory,
+			DN:        dn,
+			State:     SessionOpen,
+			Hops:      0,
+			HopBudget: b.cfg.MaxHops,
+		},
+		originDirectory: directory,
+		originDN:        dn,
+		currentRevision: target.view.Revision,
+	}
+	b.sessions[sessionID] = session
+	b.activeSessions++
+	target.openSessions++
+	return session.view, nil
 }
 
 // SessionAt returns the public view of one bind session.
 func (b *ReferralHopBroker) SessionAt(id string) (SessionView, bool) {
-	return SessionView{}, false
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	session, ok := b.sessions[id]
+	if !ok {
+		return SessionView{}, false
+	}
+	return session.view, true
 }
 
 // IssueContinuation mints one single-use ticket that carries a session to a
 // target directory.
 func (b *ReferralHopBroker) IssueContinuation(sessionID, directory, dn string) (ContinuationView, error) {
-	return ContinuationView{}, errNotImplemented
+	if !validIdentifier(sessionID) || !validIdentifier(directory) || !validIdentifier(dn) {
+		return ContinuationView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	session, ok := b.sessions[sessionID]
+	if !ok {
+		return ContinuationView{}, ErrSessionUnknown
+	}
+	if isClosedSession(session.view.State) {
+		return ContinuationView{}, ErrSessionClosed
+	}
+
+	target, ok := b.directories[directory]
+	if !ok {
+		return ContinuationView{}, ErrDirectoryUnknown
+	}
+	if target.view.State == DirectoryRetired {
+		return ContinuationView{}, ErrDirectoryRetired
+	}
+	if b.outstandingTickets >= b.cfg.MaxTickets {
+		return ContinuationView{}, ErrTicketCap
+	}
+
+	ticketID := b.nextIDLocked("ticket")
+	view := ContinuationView{
+		ID:             ticketID,
+		Session:        sessionID,
+		Directory:      directory,
+		DN:             dn,
+		State:          ContinuationMinted,
+		AnchorRevision: target.view.Revision,
+	}
+	b.tickets[ticketID] = &ticketEntry{view: view}
+	b.outstandingTickets++
+	return view, nil
 }
 
-// FollowContinuation consumes one ticket and advances the session by one hop.
+// FollowContinuation reconciles ticket, session, principal and target anchor
+// in one critical section and commits the single hop only after every check.
 func (b *ReferralHopBroker) FollowContinuation(sessionID, ticketID string) (HopView, error) {
-	return HopView{}, errNotImplemented
+	if !validIdentifier(sessionID) || !validIdentifier(ticketID) {
+		return HopView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	session, ok := b.sessions[sessionID]
+	if !ok {
+		return HopView{}, ErrSessionUnknown
+	}
+	if isClosedSession(session.view.State) {
+		return HopView{}, ErrSessionClosed
+	}
+
+	ticket, ok := b.tickets[ticketID]
+	if !ok || ticket.view.Session != sessionID {
+		return HopView{}, ErrTicketUnknown
+	}
+	if ticket.view.State == ContinuationConsumed {
+		return HopView{}, ErrTicketConsumed
+	}
+
+	target, ok := b.directories[ticket.view.Directory]
+	if !ok {
+		return HopView{}, ErrDirectoryUnknown
+	}
+	switch target.view.State {
+	case DirectoryRetired:
+		return HopView{}, ErrDirectoryRetired
+	case DirectoryQuarantined:
+		return HopView{}, ErrDirectoryQuarantined
+	}
+	if ticket.view.AnchorRevision != target.view.Revision {
+		return HopView{}, ErrAnchorStale
+	}
+
+	if session.view.Hops >= session.view.HopBudget {
+		return HopView{}, ErrHopBudget
+	}
+
+	originDirectory, ok := b.directories[session.originDirectory]
+	if !ok {
+		return HopView{}, ErrDirectoryUnknown
+	}
+	principal := originDirectory.principals[session.originDN]
+	if principal != nil && principal.state == PrincipalLocked {
+		return HopView{}, ErrPrincipalLocked
+	}
+
+	oldDirectoryID := session.view.Directory
+	if oldDirectoryID != ticket.view.Directory {
+		if oldDirectory, ok := b.directories[oldDirectoryID]; ok && oldDirectory.openSessions > 0 {
+			oldDirectory.openSessions--
+		}
+		target.openSessions++
+	}
+
+	ticket.view.State = ContinuationConsumed
+	b.outstandingTickets--
+
+	session.view.Hops++
+	session.view.State = SessionFollowing
+	session.view.Directory = ticket.view.Directory
+	session.view.DN = ticket.view.DN
+	session.currentRevision = ticket.view.AnchorRevision
+
+	return HopView{
+		Directory: ticket.view.Directory,
+		DN:        ticket.view.DN,
+		Ordinal:   session.view.Hops,
+	}, nil
 }
 
 // SettleSession closes one session and reports its resolved directory and DN.
 func (b *ReferralHopBroker) SettleSession(sessionID string) (BindOutcome, error) {
-	return BindOutcome{}, errNotImplemented
+	if !validIdentifier(sessionID) {
+		return BindOutcome{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	session, ok := b.sessions[sessionID]
+	if !ok {
+		return BindOutcome{}, ErrSessionUnknown
+	}
+	if isClosedSession(session.view.State) {
+		return BindOutcome{}, ErrSessionClosed
+	}
+
+	if current, ok := b.directories[session.view.Directory]; ok && current.openSessions > 0 {
+		current.openSessions--
+	}
+	b.activeSessions--
+	session.view.State = SessionSettled
+
+	return BindOutcome{
+		Session:   sessionID,
+		Directory: session.view.Directory,
+		DN:        session.view.DN,
+		Hops:      session.view.Hops,
+		Revision:  session.currentRevision,
+	}, nil
 }
 
 // AbandonSession closes one session without a resolution.
 func (b *ReferralHopBroker) AbandonSession(sessionID string) (SessionView, error) {
-	return SessionView{}, errNotImplemented
+	if !validIdentifier(sessionID) {
+		return SessionView{}, ErrInvalidArgument
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	session, ok := b.sessions[sessionID]
+	if !ok {
+		return SessionView{}, ErrSessionUnknown
+	}
+	if isClosedSession(session.view.State) {
+		return SessionView{}, ErrSessionClosed
+	}
+
+	if current, ok := b.directories[session.view.Directory]; ok && current.openSessions > 0 {
+		current.openSessions--
+	}
+	b.activeSessions--
+	session.view.State = SessionAbandoned
+	return session.view, nil
 }
 
-// SessionCount reports how many bind sessions are open or resolved.
+// SessionCount reports the number of sessions still open or following.
 func (b *ReferralHopBroker) SessionCount() int {
-	return 0
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.activeSessions
 }
 
 // Sequence reports the next logical sequence number.
 func (b *ReferralHopBroker) Sequence() uint64 {
-	return 0
-}
-
-// ExportLedger exports directory anchors, principals, sessions and tickets.
-func (b *ReferralHopBroker) ExportLedger() ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// LoadLedger replaces the whole broker state with an exported ledger.
-func (b *ReferralHopBroker) LoadLedger(data []byte) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.seq
 }
 
 // validBindLimits reports whether the limits are usable.
