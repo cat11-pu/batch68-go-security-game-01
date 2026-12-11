@@ -1,7 +1,12 @@
 package task
 
 import (
+	"container/heap"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
+	"sort"
 	"sync"
 )
 
@@ -148,52 +153,125 @@ type Stats struct {
 	Revision     uint64
 }
 
-// shardRow is one registered shard with its peak and ceiling.
 type shardRow struct {
-	spec     ShardSpec
-	peak     int32
-	revision uint64
+	spec  ShardSpec
+	peak  int32
+	index int
 }
 
-// batchRow is one forecast batch with the capacity it captured per shard.
-type batchRow struct {
-	batch      string
-	generation uint64
-	tick       uint64
-	capacity   map[string]int32
-	reserved   map[string]int32
-	deadline   map[string]uint64
-	sealed     bool
-	revision   uint64
-}
-
-// reservationRow is one live reservation.
 type reservationRow struct {
 	batch      string
 	shard      string
 	capacity   int32
 	generation uint64
 	deadline   uint64
+	token      uint64
 }
 
+type reservationHeap []*reservationRow
+
+func (h reservationHeap) Len() int { return len(h) }
+
+func (h reservationHeap) Less(i, j int) bool {
+	if h[i].deadline != h[j].deadline {
+		return h[i].deadline < h[j].deadline
+	}
+	return h[i].token < h[j].token
+}
+
+func (h reservationHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h *reservationHeap) Push(value any) {
+	*h = append(*h, value.(*reservationRow))
+}
+
+func (h *reservationHeap) Pop() any {
+	old := *h
+	n := len(old)
+	row := old[n-1]
+	*h = old[:n-1]
+	return row
+}
+
+type batchRow struct {
+	batch         string
+	generation    uint64
+	tick          uint64
+	headroom      int32
+	shardCount    int
+	capacities    []int32
+	capacityTotal int64
+	reservations  map[string]*reservationRow
+	reservedTotal int64
+	deadlines     reservationHeap
+	sealed        bool
+}
+
+type snapshotShard struct {
+	Shard   string `json:"shard"`
+	Ceiling int32  `json:"ceiling"`
+	Peak    int32  `json:"peak"`
+}
+
+type snapshotReservation struct {
+	Batch      string `json:"batch"`
+	Shard      string `json:"shard"`
+	Capacity   int32  `json:"capacity"`
+	Generation uint64 `json:"generation"`
+	Deadline   uint64 `json:"deadline"`
+	Token      uint64 `json:"token"`
+}
+
+type snapshotBatch struct {
+	Batch         string                `json:"batch"`
+	Generation    uint64                `json:"generation"`
+	Tick          uint64                `json:"tick"`
+	Headroom      int32                 `json:"headroom"`
+	ShardCount    int                   `json:"shardCount"`
+	Capacities    []int32               `json:"capacities"`
+	CapacityTotal int64                 `json:"capacityTotal"`
+	ReservedTotal int64                 `json:"reservedTotal"`
+	Sealed        bool                  `json:"sealed"`
+	Reservations  []snapshotReservation `json:"reservations"`
+}
+
+type snapshotFile struct {
+	Version        int             `json:"version"`
+	Config         Config          `json:"config"`
+	Now            uint64          `json:"now"`
+	Revision       uint64          `json:"revision"`
+	BatchSeq       uint64          `json:"batchSeq"`
+	ReservationSeq uint64          `json:"reservationSeq"`
+	Current        string          `json:"current"`
+	Shards         []snapshotShard `json:"shards"`
+	Batches        []snapshotBatch `json:"batches"`
+	Stats          Stats           `json:"stats"`
+	LastForecast   ForecastReceipt `json:"lastForecast"`
+	LastReserve    ReserveReceipt  `json:"lastReserve"`
+	LastSeal       SealReport      `json:"lastSeal"`
+}
+
+const snapshotVersion = 1
+
 // ShardForecaster arbitrates the shard peak table and the reservation ledger.
-// The shard side keeps every registered shard with its ceiling and observed
-// peak; the forecast side keeps every retained batch with the capacity it
-// captured per shard, the live reservation of each shard with its generation and
-// deadline and the sealed flag. Both sides share one shard cap, one batch cap,
-// one headroom, one hold window, one generation per batch and one revision.
 type ShardForecaster struct {
 	cfg Config
 
-	mu           sync.Mutex
-	now          uint64
-	revision     uint64
-	batchSeq     uint64
+	mu               sync.Mutex
+	now              uint64
+	revision         uint64
+	batchSeq         uint64
+	reservationSeq   uint64
+	reservationCount int
+
+	shardList    []*shardRow
 	shards       map[string]*shardRow
-	batches      map[string]*batchRow
-	order        []string
-	current      string
-	reserves     map[string]map[string]*reservationRow // batch -> shard -> reservation
+	sortedShards []string
+
+	batches map[string]*batchRow
+	order   []string
+	current string
+
 	lastForecast ForecastReceipt
 	lastReserve  ReserveReceipt
 	lastSeal     SealReport
@@ -204,11 +282,10 @@ type ShardForecaster struct {
 // ledger starts at tick 1 with revision 0.
 func NewShardForecaster(cfg Config) *ShardForecaster {
 	return &ShardForecaster{
-		cfg:      cfg,
-		now:      1,
-		shards:   make(map[string]*shardRow),
-		batches:  make(map[string]*batchRow),
-		reserves: make(map[string]map[string]*reservationRow),
+		cfg:     cfg,
+		now:     1,
+		shards:  make(map[string]*shardRow),
+		batches: make(map[string]*batchRow),
 	}
 }
 
@@ -217,188 +294,882 @@ func (s *ShardForecaster) Config() Config {
 	return s.cfg
 }
 
-// Configure replaces the bounds used by later operations. Every bound must be
-// positive and the shard and batch caps must not fall below the entries already
-// held. A batch keeps the capacity it captured when it was forecast, so the
-// headroom and the hold window only affect later forecasts and reservations.
+func validConfig(cfg Config) bool {
+	return cfg.MaxShards > 0 &&
+		cfg.MaxBatches > 0 &&
+		cfg.Headroom > 0 &&
+		cfg.HoldTicks > 0 &&
+		cfg.MaxScan > 0
+}
+
+func (s *ShardForecaster) reject(err error) error {
+	s.stats.Rejected++
+	return err
+}
+
+func (s *ShardForecaster) bumpRevision() {
+	s.revision++
+	s.stats.Revision = s.revision
+}
+
+func forecastCapacity(peak, headroom, ceiling int32) int32 {
+	capacity := int64(peak) + int64(headroom)
+	if capacity > int64(ceiling) {
+		return ceiling
+	}
+	return int32(capacity)
+}
+
+func (s *ShardForecaster) shardViewLocked(row *shardRow) ShardView {
+	view := ShardView{
+		Shard:   row.spec.Shard,
+		Ceiling: row.spec.Ceiling,
+		Peak:    row.peak,
+	}
+	if batch := s.batches[s.current]; batch != nil {
+		if row.index >= 0 && row.index < len(batch.capacities) {
+			view.Forecast = batch.capacities[row.index]
+		}
+		if reservation := batch.reservations[row.spec.Shard]; reservation != nil {
+			view.Reserved = reservation.capacity
+			view.Deadline = reservation.deadline
+		}
+	}
+	return view
+}
+
+// Configure replaces the bounds used by later operations.
 func (s *ShardForecaster) Configure(cfg Config) error {
-	return ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !validConfig(cfg) {
+		return s.reject(ErrConfig)
+	}
+	if cfg.MaxShards < len(s.shardList) || cfg.MaxBatches < len(s.batches) {
+		return s.reject(ErrConfig)
+	}
+
+	s.cfg = cfg
+	return nil
 }
 
 // Generation reports the current revision.
 func (s *ShardForecaster) Generation() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return 0
+	return s.revision
 }
 
 // Now reports the current tick.
 func (s *ShardForecaster) Now() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return 0
+	return s.now
 }
 
-// Advance moves the logical clock to a later tick. The new tick must be
-// strictly greater than the current one; reservations whose deadline has been
-// reached are dropped and their capacity returns to the batch.
+type expiryResult struct {
+	count    int
+	released int64
+}
+
+func (s *ShardForecaster) expireBatchLocked(batch *batchRow, tick uint64) expiryResult {
+	var result expiryResult
+	for batch.deadlines.Len() > 0 && batch.deadlines[0].deadline <= tick {
+		row := heap.Pop(&batch.deadlines).(*reservationRow)
+		current := batch.reservations[row.shard]
+		if current != row {
+			continue
+		}
+
+		delete(batch.reservations, row.shard)
+		batch.reservedTotal -= int64(row.capacity)
+		s.reservationCount--
+		result.count++
+		result.released += int64(row.capacity)
+	}
+	return result
+}
+
+// Advance moves the logical clock to a later tick.
 func (s *ShardForecaster) Advance(tick uint64) (AdvanceReport, error) {
-	return AdvanceReport{}, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if tick == 0 {
+		return AdvanceReport{}, s.reject(ErrArgument)
+	}
+	if tick <= s.now {
+		return AdvanceReport{}, s.reject(ErrTickOrder)
+	}
+
+	previous := s.now
+	s.now = tick
+
+	var expired int
+	var released int64
+	for _, batchID := range s.order {
+		batch := s.batches[batchID]
+		if batch == nil {
+			continue
+		}
+		result := s.expireBatchLocked(batch, tick)
+		expired += result.count
+		released += result.released
+	}
+
+	s.bumpRevision()
+	report := AdvanceReport{
+		Tick:     tick,
+		Previous: previous,
+		Expired:  expired,
+		Released: int32(released),
+		Scanned:  1,
+	}
+	s.stats.Scanned = report.Scanned
+	return report, nil
 }
 
-// RegisterShard declares one shard line. The identifier must be non-empty and
-// unique, the ceiling must be positive and the shard table must have room.
+// RegisterShard declares one shard line.
 func (s *ShardForecaster) RegisterShard(spec ShardSpec) (ShardView, error) {
-	return ShardView{}, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if spec.Shard == "" {
+		return ShardView{}, s.reject(ErrArgument)
+	}
+	if spec.Ceiling <= 0 {
+		return ShardView{}, s.reject(ErrArgument)
+	}
+	if _, exists := s.shards[spec.Shard]; exists {
+		return ShardView{}, s.reject(ErrDuplicateShard)
+	}
+	if len(s.shardList) >= s.cfg.MaxShards {
+		return ShardView{}, s.reject(ErrShardLimit)
+	}
+
+	row := &shardRow{spec: spec, index: len(s.shardList)}
+	s.shardList = append(s.shardList, row)
+	s.shards[spec.Shard] = row
+
+	pos, found := slices.BinarySearch(s.sortedShards, spec.Shard)
+	if !found {
+		s.sortedShards = append(s.sortedShards, "")
+		copy(s.sortedShards[pos+1:], s.sortedShards[pos:])
+		s.sortedShards[pos] = spec.Shard
+	}
+
+	s.stats.Registered++
+	s.bumpRevision()
+	return s.shardViewLocked(row), nil
 }
 
 // Shard reports one registered shard.
 func (s *ShardForecaster) Shard(shard string) (ShardView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return ShardView{}, false
+	row, ok := s.shards[shard]
+	if !ok {
+		return ShardView{}, false
+	}
+	return s.shardViewLocked(row), true
 }
 
 // Shards lists the registered shards in ascending identifier order.
 func (s *ShardForecaster) Shards() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+	return slices.Clone(s.sortedShards)
 }
 
-// Observe records one peak sample for a shard. The sample must be positive; the
-// peak keeps the highest sample seen for the shard.
+// Observe records one peak sample for a shard.
 func (s *ShardForecaster) Observe(shard string, players int32) (ShardView, error) {
-	return ShardView{}, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if shard == "" {
+		return ShardView{}, s.reject(ErrArgument)
+	}
+	if players <= 0 {
+		return ShardView{}, s.reject(ErrArgument)
+	}
+	row, ok := s.shards[shard]
+	if !ok {
+		return ShardView{}, s.reject(ErrUnknownShard)
+	}
+
+	if players > row.peak {
+		row.peak = players
+	}
+
+	s.stats.Observes++
+	s.bumpRevision()
+	return s.shardViewLocked(row), nil
 }
 
 // Peak reports the observed peak of one shard.
 func (s *ShardForecaster) Peak(shard string) int32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if row, ok := s.shards[shard]; ok {
+		return row.peak
+	}
 	return 0
 }
 
-// Forecast starts one forecast batch: every registered shard gets a forecast
-// capacity computed from its observed peak, the configured headroom and its
-// ceiling, and the batch becomes the current generation. The capacity a batch
-// captures never changes afterwards.
+// Forecast starts one forecast batch and freezes its per-shard capacities.
 func (s *ShardForecaster) Forecast(batch string) (ForecastReceipt, error) {
-	return ForecastReceipt{}, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if batch == "" {
+		return ForecastReceipt{}, s.reject(ErrArgument)
+	}
+	if _, exists := s.batches[batch]; exists {
+		return ForecastReceipt{}, s.reject(ErrDuplicateBatch)
+	}
+	if len(s.batches) >= s.cfg.MaxBatches {
+		return ForecastReceipt{}, s.reject(ErrBatchLimit)
+	}
+
+	generation := s.batchSeq + 1
+	capacities := make([]int32, len(s.shardList))
+	var capacityTotal int64
+	for _, row := range s.shardList {
+		capacity := forecastCapacity(row.peak, s.cfg.Headroom, row.spec.Ceiling)
+		capacities[row.index] = capacity
+		capacityTotal += int64(capacity)
+	}
+
+	previousCurrent := s.current
+	row := &batchRow{
+		batch:         batch,
+		generation:    generation,
+		tick:          s.now,
+		headroom:      s.cfg.Headroom,
+		shardCount:    len(capacities),
+		capacities:    capacities,
+		capacityTotal: capacityTotal,
+		reservations:  make(map[string]*reservationRow),
+	}
+
+	s.batches[batch] = row
+	s.order = append(s.order, batch)
+	if previousCurrent != "" {
+		if previous := s.batches[previousCurrent]; previous != nil {
+			previous.capacities = nil
+		}
+	}
+	s.current = batch
+	s.batchSeq = generation
+
+	receipt := ForecastReceipt{
+		Batch:      batch,
+		Generation: generation,
+		Tick:       s.now,
+		Shards:     slices.Clone(s.sortedShards),
+		Capacity:   capacityTotal,
+		Scanned:    1,
+	}
+	s.lastForecast = receipt
+	s.stats.Forecasts++
+	s.stats.Scanned = receipt.Scanned
+	s.bumpRevision()
+	return receipt, nil
 }
 
 // Batch reports one retained forecast batch.
 func (s *ShardForecaster) Batch(batch string) (BatchView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return BatchView{}, false
+	return s.batchViewLocked(batch)
 }
 
 // CurrentBatch reports the batch that accepts reservations.
 func (s *ShardForecaster) CurrentBatch() (BatchView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return BatchView{}, false
+	if s.current == "" {
+		return BatchView{}, false
+	}
+	return s.batchViewLocked(s.current)
+}
+
+func (s *ShardForecaster) batchViewLocked(batch string) (BatchView, bool) {
+	row, ok := s.batches[batch]
+	if !ok {
+		return BatchView{}, false
+	}
+	return BatchView{
+		Batch:      row.batch,
+		Generation: row.generation,
+		Tick:       row.tick,
+		Shards:     row.shardCount,
+		Capacity:   row.capacityTotal,
+		Reserved:   row.reservedTotal,
+		Sealed:     row.sealed,
+		Current:    row.batch == s.current,
+	}, true
 }
 
 // Batches lists the retained batches in creation order.
 func (s *ShardForecaster) Batches() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+	return slices.Clone(s.order)
 }
 
 // BatchGeneration reports the generation of one forecast batch.
 func (s *ShardForecaster) BatchGeneration(batch string) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if row, ok := s.batches[batch]; ok {
+		return row.generation
+	}
 	return 0
 }
 
-// Reserve holds capacity for one shard inside one batch. The batch must exist,
-// must still be the current generation and must not be sealed; the shard must
-// exist, must not already hold a reservation in that batch and the capacity must
-// be positive and fit the capacity the batch captured for that shard.
+// Reserve holds capacity for one shard inside the current generation batch.
 func (s *ShardForecaster) Reserve(batch, shard string, capacity int32) (ReserveReceipt, error) {
-	return ReserveReceipt{}, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if batch == "" || shard == "" {
+		return ReserveReceipt{}, s.reject(ErrArgument)
+	}
+	if capacity <= 0 {
+		return ReserveReceipt{}, s.reject(ErrArgument)
+	}
+	batchRow, ok := s.batches[batch]
+	if !ok {
+		return ReserveReceipt{}, s.reject(ErrUnknownBatch)
+	}
+	if batchRow.sealed {
+		return ReserveReceipt{}, s.reject(ErrBatchSealed)
+	}
+	if batch != s.current {
+		return ReserveReceipt{}, s.reject(ErrStaleBatch)
+	}
+	shardRow, ok := s.shards[shard]
+	if !ok {
+		return ReserveReceipt{}, s.reject(ErrUnknownShard)
+	}
+	if _, exists := batchRow.reservations[shard]; exists {
+		return ReserveReceipt{}, s.reject(ErrDuplicateReserve)
+	}
+
+	var forecast int32
+	if shardRow.index < len(batchRow.capacities) {
+		forecast = batchRow.capacities[shardRow.index]
+	}
+	if capacity > forecast {
+		return ReserveReceipt{}, s.reject(ErrOverCapacity)
+	}
+
+	s.reservationSeq++
+	reservation := &reservationRow{
+		batch:      batch,
+		shard:      shard,
+		capacity:   capacity,
+		generation: batchRow.generation,
+		deadline:   s.now + uint64(s.cfg.HoldTicks),
+		token:      s.reservationSeq,
+	}
+	batchRow.reservations[shard] = reservation
+	batchRow.reservedTotal += int64(capacity)
+	s.reservationCount++
+	heap.Push(&batchRow.deadlines, reservation)
+
+	view := Reservation{
+		Batch:      batch,
+		Shard:      shard,
+		Capacity:   capacity,
+		Generation: batchRow.generation,
+		Deadline:   reservation.deadline,
+	}
+	receipt := ReserveReceipt{
+		Reservation: view,
+		Reserved:    capacity,
+		Forecast:    forecast,
+		Scanned:     1,
+	}
+	s.lastReserve = receipt
+	s.stats.Reserves++
+	s.stats.Scanned = receipt.Scanned
+	s.bumpRevision()
+	return receipt, nil
 }
 
 // Reservation reports the live reservation of one shard in one batch.
 func (s *ShardForecaster) Reservation(batch, shard string) (Reservation, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Reservation{}, false
+	batchRow, ok := s.batches[batch]
+	if !ok {
+		return Reservation{}, false
+	}
+	row, ok := batchRow.reservations[shard]
+	if !ok {
+		return Reservation{}, false
+	}
+	return Reservation{
+		Batch:      row.batch,
+		Shard:      row.shard,
+		Capacity:   row.capacity,
+		Generation: row.generation,
+		Deadline:   row.deadline,
+	}, true
 }
 
-// Reservations lists, in ascending shard order, the shards that hold a live
-// reservation in one batch.
+// Reservations lists, in ascending shard order, the live reservations in a batch.
 func (s *ShardForecaster) Reservations(batch string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+	batchRow, ok := s.batches[batch]
+	if !ok {
+		return nil
+	}
+	shards := make([]string, 0, len(batchRow.reservations))
+	for shard := range batchRow.reservations {
+		shards = append(shards, shard)
+	}
+	sort.Strings(shards)
+	return shards
 }
 
 // Release drops one reservation and returns its capacity to the batch.
 func (s *ShardForecaster) Release(batch, shard string) (ReleaseReceipt, error) {
-	return ReleaseReceipt{}, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if batch == "" || shard == "" {
+		return ReleaseReceipt{}, s.reject(ErrArgument)
+	}
+	batchRow, ok := s.batches[batch]
+	if !ok {
+		return ReleaseReceipt{}, s.reject(ErrUnknownBatch)
+	}
+	if batchRow.sealed {
+		return ReleaseReceipt{}, s.reject(ErrBatchSealed)
+	}
+	reservation, ok := batchRow.reservations[shard]
+	if !ok {
+		return ReleaseReceipt{}, s.reject(ErrUnknownReserve)
+	}
+
+	delete(batchRow.reservations, shard)
+	batchRow.reservedTotal -= int64(reservation.capacity)
+	s.reservationCount--
+
+	receipt := ReleaseReceipt{
+		Batch:    batch,
+		Shard:    shard,
+		Capacity: reservation.capacity,
+		Reserved: 0,
+		Scanned:  1,
+	}
+	s.stats.Releases++
+	s.stats.Scanned = receipt.Scanned
+	s.bumpRevision()
+	return receipt, nil
 }
 
-// Seal freezes the current generation batch, keeps its reservations as the
-// sealed account and drops every earlier batch together with its reservations.
-// Only the current batch may be sealed and it may be sealed at most once.
+// Seal freezes the current batch and drops every earlier retained batch.
 func (s *ShardForecaster) Seal(batch string) (SealReport, error) {
-	return SealReport{}, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if batch == "" {
+		return SealReport{}, s.reject(ErrArgument)
+	}
+	batchRow, ok := s.batches[batch]
+	if !ok {
+		return SealReport{}, s.reject(ErrUnknownBatch)
+	}
+	if batchRow.sealed {
+		return SealReport{}, s.reject(ErrBatchSealed)
+	}
+	if batch != s.current || batchRow.generation != s.batchSeq {
+		return SealReport{}, s.reject(ErrStaleBatch)
+	}
+
+	s.expireBatchLocked(batchRow, s.now)
+
+	pos := slices.Index(s.order, batch)
+	if pos < 0 {
+		return SealReport{}, s.reject(ErrInvariant)
+	}
+	dropped := make([]string, 0, pos)
+	for _, earlier := range s.order[:pos] {
+		dropped = append(dropped, earlier)
+		if earlierRow := s.batches[earlier]; earlierRow != nil {
+			s.reservationCount -= len(earlierRow.reservations)
+			delete(s.batches, earlier)
+		}
+	}
+	s.order = slices.Clone(s.order[pos:])
+
+	batchRow.sealed = true
+	report := SealReport{
+		Batch:    batch,
+		Sealed:   len(batchRow.reservations),
+		Dropped:  dropped,
+		Reserved: batchRow.reservedTotal,
+		Scanned:  1,
+	}
+	s.lastSeal = report
+	s.stats.Seals++
+	s.stats.Scanned = report.Scanned
+	s.bumpRevision()
+	return report, nil
+}
+
+func (s *ShardForecaster) buildSnapshotLocked() snapshotFile {
+	file := snapshotFile{
+		Version:        snapshotVersion,
+		Config:         s.cfg,
+		Now:            s.now,
+		Revision:       s.revision,
+		BatchSeq:       s.batchSeq,
+		ReservationSeq: s.reservationSeq,
+		Current:        s.current,
+		Stats:          s.stats,
+		LastForecast:   s.lastForecast,
+		LastReserve:    s.lastReserve,
+		LastSeal:       s.lastSeal,
+	}
+
+	file.Shards = make([]snapshotShard, 0, len(s.shardList))
+	for _, row := range s.shardList {
+		file.Shards = append(file.Shards, snapshotShard{
+			Shard:   row.spec.Shard,
+			Ceiling: row.spec.Ceiling,
+			Peak:    row.peak,
+		})
+	}
+
+	file.Batches = make([]snapshotBatch, 0, len(s.order))
+	for _, batchID := range s.order {
+		batch := s.batches[batchID]
+		if batch == nil {
+			continue
+		}
+		item := snapshotBatch{
+			Batch:         batch.batch,
+			Generation:    batch.generation,
+			Tick:          batch.tick,
+			Headroom:      batch.headroom,
+			ShardCount:    batch.shardCount,
+			CapacityTotal: batch.capacityTotal,
+			ReservedTotal: batch.reservedTotal,
+			Sealed:        batch.sealed,
+			Capacities:    slices.Clone(batch.capacities),
+			Reservations:  make([]snapshotReservation, 0, len(batch.reservations)),
+		}
+		shardIDs := make([]string, 0, len(batch.reservations))
+		for shardID := range batch.reservations {
+			shardIDs = append(shardIDs, shardID)
+		}
+		sort.Strings(shardIDs)
+		for _, shardID := range shardIDs {
+			row := batch.reservations[shardID]
+			item.Reservations = append(item.Reservations, snapshotReservation{
+				Batch:      row.batch,
+				Shard:      row.shard,
+				Capacity:   row.capacity,
+				Generation: row.generation,
+				Deadline:   row.deadline,
+				Token:      row.token,
+			})
+		}
+		file.Batches = append(file.Batches, item)
+	}
+	return file
 }
 
 // Snapshot exports the ledger as opaque bytes.
 func (s *ShardForecaster) Snapshot() ([]byte, error) {
-	return nil, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	data, err := json.Marshal(s.buildSnapshotLocked())
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrSnapshot, err)
+	}
+	return data, nil
 }
 
-// Restore replaces the whole ledger with one exported earlier. The bounds, the
-// clock, the revision, the shard peaks, every retained batch with its captured
-// capacity and sealed flag and every reservation with its generation and
-// deadline are restored together; a malformed payload is rejected atomically.
+// Restore replaces the whole ledger with one exported earlier snapshot.
 func (s *ShardForecaster) Restore(data []byte) error {
-	return ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var file snapshotFile
+	if err := json.Unmarshal(data, &file); err != nil || file.Version != snapshotVersion {
+		s.stats.Rejected++
+		return ErrSnapshot
+	}
+	if !validConfig(file.Config) || file.Now == 0 ||
+		len(file.Shards) > file.Config.MaxShards ||
+		len(file.Batches) > file.Config.MaxBatches {
+		s.stats.Rejected++
+		return ErrSnapshot
+	}
+
+	shardList := make([]*shardRow, 0, len(file.Shards))
+	shards := make(map[string]*shardRow, len(file.Shards))
+	sortedShards := make([]string, 0, len(file.Shards))
+	for index, item := range file.Shards {
+		if item.Shard == "" || item.Ceiling <= 0 || item.Peak < 0 {
+			s.stats.Rejected++
+			return ErrSnapshot
+		}
+		if _, exists := shards[item.Shard]; exists {
+			s.stats.Rejected++
+			return ErrSnapshot
+		}
+		row := &shardRow{
+			spec:  ShardSpec{Shard: item.Shard, Ceiling: item.Ceiling},
+			peak:  item.Peak,
+			index: index,
+		}
+		shardList = append(shardList, row)
+		shards[item.Shard] = row
+		sortedShards = append(sortedShards, item.Shard)
+	}
+	sort.Strings(sortedShards)
+
+	batches := make(map[string]*batchRow, len(file.Batches))
+	order := make([]string, 0, len(file.Batches))
+	reservationSeq := file.ReservationSeq
+	reservationCount := 0
+	for _, item := range file.Batches {
+		if item.Batch == "" || item.Generation == 0 {
+			s.stats.Rejected++
+			return ErrSnapshot
+		}
+		if _, exists := batches[item.Batch]; exists {
+			s.stats.Rejected++
+			return ErrSnapshot
+		}
+		batch := &batchRow{
+			batch:         item.Batch,
+			generation:    item.Generation,
+			tick:          item.Tick,
+			headroom:      item.Headroom,
+			shardCount:    item.ShardCount,
+			capacityTotal: item.CapacityTotal,
+			reservedTotal: item.ReservedTotal,
+			sealed:        item.Sealed,
+			capacities:    slices.Clone(item.Capacities),
+			reservations:  make(map[string]*reservationRow, len(item.Reservations)),
+		}
+		if batch.capacities != nil && len(batch.capacities) != batch.shardCount {
+			s.stats.Rejected++
+			return ErrSnapshot
+		}
+
+		var reservedSum int64
+		for _, reservation := range item.Reservations {
+			shard := shards[reservation.Shard]
+			if reservation.Batch != item.Batch || reservation.Shard == "" ||
+				shard == nil || reservation.Capacity <= 0 ||
+				reservation.Generation != item.Generation || reservation.Deadline == 0 {
+				s.stats.Rejected++
+				return ErrSnapshot
+			}
+			if batch.capacities != nil && shard.index < len(batch.capacities) &&
+				reservation.Capacity > batch.capacities[shard.index] {
+				s.stats.Rejected++
+				return ErrSnapshot
+			}
+			token := reservation.Token
+			if token == 0 {
+				reservationSeq++
+				token = reservationSeq
+			} else if token > reservationSeq {
+				reservationSeq = token
+			}
+			row := &reservationRow{
+				batch:      reservation.Batch,
+				shard:      reservation.Shard,
+				capacity:   reservation.Capacity,
+				generation: reservation.Generation,
+				deadline:   reservation.Deadline,
+				token:      token,
+			}
+			batch.reservations[reservation.Shard] = row
+			heap.Push(&batch.deadlines, row)
+			reservedSum += int64(row.capacity)
+			reservationCount++
+		}
+		if reservedSum != batch.reservedTotal {
+			s.stats.Rejected++
+			return ErrSnapshot
+		}
+
+		batches[item.Batch] = batch
+		order = append(order, item.Batch)
+	}
+
+	if file.Current != "" {
+		if _, ok := batches[file.Current]; !ok {
+			s.stats.Rejected++
+			return ErrSnapshot
+		}
+	} else if len(order) != 0 {
+		s.stats.Rejected++
+		return ErrSnapshot
+	}
+
+	s.cfg = file.Config
+	s.now = file.Now
+	s.revision = file.Revision
+	s.batchSeq = file.BatchSeq
+	s.reservationSeq = reservationSeq
+	s.reservationCount = reservationCount
+	s.shardList = shardList
+	s.shards = shards
+	s.sortedShards = sortedShards
+	s.batches = batches
+	s.order = order
+	s.current = file.Current
+	s.stats = file.Stats
+	s.stats.Restores++
+	s.stats.Revision = s.revision
+	s.lastForecast = file.LastForecast
+	s.lastReserve = file.LastReserve
+	s.lastSeal = file.LastSeal
+	return nil
 }
 
 // Validate checks the internal consistency of the ledger.
 func (s *ShardForecaster) Validate() error {
-	return ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !validConfig(s.cfg) || s.now == 0 {
+		return ErrInvariant
+	}
+	if len(s.shardList) != len(s.shards) {
+		return ErrInvariant
+	}
+
+	wantShards := make([]string, 0, len(s.shardList))
+	for index, row := range s.shardList {
+		if row.index != index || s.shards[row.spec.Shard] != row {
+			return ErrInvariant
+		}
+		wantShards = append(wantShards, row.spec.Shard)
+	}
+	sort.Strings(wantShards)
+	if !slices.Equal(wantShards, s.sortedShards) {
+		return ErrInvariant
+	}
+
+	if len(s.order) != len(s.batches) {
+		return ErrInvariant
+	}
+	generations := make(map[uint64]struct{}, len(s.order))
+	reservationCount := 0
+	for _, batchID := range s.order {
+		batch := s.batches[batchID]
+		if batch == nil || batch.batch != batchID || batch.generation == 0 {
+			return ErrInvariant
+		}
+		if _, exists := generations[batch.generation]; exists {
+			return ErrInvariant
+		}
+		generations[batch.generation] = struct{}{}
+
+		var reservedSum int64
+		for shardID, reservation := range batch.reservations {
+			shard := s.shards[shardID]
+			if reservation.batch != batchID || reservation.shard != shardID ||
+				reservation.generation != batch.generation || reservation.capacity <= 0 ||
+				reservation.deadline == 0 || shard == nil {
+				return ErrInvariant
+			}
+			if batch.capacities != nil && shard.index < len(batch.capacities) &&
+				reservation.capacity > batch.capacities[shard.index] {
+				return ErrInvariant
+			}
+			reservedSum += int64(reservation.capacity)
+		}
+		if reservedSum != batch.reservedTotal {
+			return ErrInvariant
+		}
+		reservationCount += len(batch.reservations)
+	}
+
+	if reservationCount != s.reservationCount {
+		return ErrInvariant
+	}
+	if s.current != "" {
+		current := s.batches[s.current]
+		if current == nil || current.generation != s.batchSeq {
+			return ErrInvariant
+		}
+	} else if s.batchSeq != 0 {
+		return ErrInvariant
+	}
+	return nil
 }
 
 // Summary reports the shape of the ledger.
 func (s *ShardForecaster) Summary() Summary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Summary{}
+
+	var capacity, reserved int64
+	for _, batchID := range s.order {
+		batch := s.batches[batchID]
+		if batch == nil {
+			continue
+		}
+		capacity += batch.capacityTotal
+		reserved += batch.reservedTotal
+	}
+	return Summary{
+		Shards:          len(s.shardList),
+		Batches:         len(s.batches),
+		Reservations:    s.reservationCount,
+		Capacity:        capacity,
+		Reserved:        reserved,
+		BatchGeneration: s.batchSeq,
+		Revision:        s.revision,
+	}
 }
 
 // Stats reports the counters of the ledger.
 func (s *ShardForecaster) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{}
+
+	stats := s.stats
+	stats.Shards = len(s.shardList)
+	stats.Reservations = s.reservationCount
+	stats.Revision = s.revision
+	return stats
 }
 
 // LastForecast reports the most recent accepted forecast.
 func (s *ShardForecaster) LastForecast() ForecastReceipt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return ForecastReceipt{}
+	return s.lastForecast
 }
 
 // LastReserve reports the most recent accepted reservation.
 func (s *ShardForecaster) LastReserve() ReserveReceipt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return ReserveReceipt{}
+	return s.lastReserve
 }
 
 // LastSeal reports the most recent accepted seal.
 func (s *ShardForecaster) LastSeal() SealReport {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return SealReport{}
+	return s.lastSeal
 }
