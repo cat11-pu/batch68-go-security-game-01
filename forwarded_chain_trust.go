@@ -5,10 +5,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the forwarded chain guard.
 var (
 	ErrInvalidArgument = errors.New("invalid argument")
@@ -110,88 +106,210 @@ type RouteStats struct {
 // and seals the origin that survives the attestation walk.
 type ForwardedTrust struct {
 	limits EdgeLimits
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	ticket uint64
 	epoch  uint64
 	routes map[string]*routeEntry
 	keys   map[string]*KeyView
-	seals  map[string]*RouteSeal
 	order  []string
-	stats  RouteStats
+	// keyOrder preserves registration order independently from route order.
+	keyOrder   []string
+	usableKeys int
+	stats      RouteStats
 }
 
 // routeEntry is one route window and the state that is not part of its public
 // view.
 type routeEntry struct {
 	route  Route
-	claims []HopClaim
+	claims []claimEntry
 	seal   RouteSeal
 }
 
+// claimEntry is the compact resident form of a hop claim. The route id,
+// position and address byte count are reconstructed from the route ledger so
+// they do not have to be repeated for every claim.
+type claimEntry struct {
+	addr  string
+	keyID string
+}
+
+// hardMaxInspect is the absolute ceiling for one seal. Early claims must be
+// enough to establish the origin; scanning an unbounded spoofed tail would let
+// an attacker turn sealing into linear work.
+const hardMaxInspect = 24
+
 // NewForwardedTrust builds an empty guard with the given bounds.
 func NewForwardedTrust(limits EdgeLimits) *ForwardedTrust {
+	routeCapacity := limits.MaxRoutes
+	if routeCapacity < 0 {
+		routeCapacity = 0
+	}
+	if routeCapacity > 65536 {
+		routeCapacity = 65536
+	}
+	keyCapacity := limits.MaxKeys
+	if keyCapacity < 0 {
+		keyCapacity = 0
+	}
+	if keyCapacity > 4096 {
+		keyCapacity = 4096
+	}
 	return &ForwardedTrust{
-		limits: limits,
-		ticket: 1,
-		epoch:  1,
-		routes: make(map[string]*routeEntry),
-		keys:   make(map[string]*KeyView),
-		seals:  make(map[string]*RouteSeal),
+		limits:   limits,
+		ticket:   1,
+		epoch:    1,
+		routes:   make(map[string]*routeEntry, routeCapacity),
+		keys:     make(map[string]*KeyView, keyCapacity),
+		order:    make([]string, 0, routeCapacity),
+		keyOrder: make([]string, 0, keyCapacity),
 	}
 }
 
 // ApplyLimits replaces the bounds of the guard. Every bound must be positive;
 // a rejected update leaves the previous bounds in place.
 func (f *ForwardedTrust) ApplyLimits(limits EdgeLimits) error {
-	return errNotImplemented
+	if !validEdgeLimits(limits) {
+		return ErrInvalidArgument
+	}
+	f.mu.Lock()
+	f.limits = limits
+	f.mu.Unlock()
+	return nil
 }
 
 // Limits returns the bounds the guard was built with.
 func (f *ForwardedTrust) Limits() EdgeLimits {
-	return f.limits
+	f.mu.RLock()
+	limits := f.limits
+	f.mu.RUnlock()
+	return limits
 }
 
 // Ticket reports the next logical ticket handed to routes and seals.
 func (f *ForwardedTrust) Ticket() uint64 {
-	return 0
+	f.mu.RLock()
+	ticket := f.ticket
+	f.mu.RUnlock()
+	return ticket
 }
 
 // RegisterKey records one attestation key with its trust weight. The weight
 // must be positive.
 func (f *ForwardedTrust) RegisterKey(keyID string, weight int) (KeyView, error) {
-	return KeyView{}, errNotImplemented
+	if keyID == "" || weight <= 0 {
+		f.mu.Lock()
+		f.stats.Rejected++
+		f.mu.Unlock()
+		return KeyView{}, ErrInvalidArgument
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if _, ok := f.keys[keyID]; ok {
+		f.stats.Rejected++
+		return KeyView{}, ErrKeyExists
+	}
+	if f.usableKeys >= f.limits.MaxKeys {
+		f.stats.Rejected++
+		return KeyView{}, ErrKeyCap
+	}
+
+	key := &KeyView{
+		KeyID:  keyID,
+		Weight: weight,
+		Epoch:  f.epoch,
+		Usable: true,
+	}
+	f.keys[keyID] = key
+	f.keyOrder = append(f.keyOrder, keyID)
+	f.usableKeys++
+	f.stats.Keys = len(f.keys)
+	return *key, nil
 }
 
 // RevokeKey revokes one attestation key and advances the keyring epoch. Routes
 // opened under an older epoch can no longer be sealed.
 func (f *ForwardedTrust) RevokeKey(keyID string) (KeyView, error) {
-	return KeyView{}, errNotImplemented
+	if keyID == "" {
+		f.mu.Lock()
+		f.stats.Rejected++
+		f.mu.Unlock()
+		return KeyView{}, ErrInvalidArgument
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	key, ok := f.keys[keyID]
+	if !ok {
+		f.stats.Rejected++
+		return KeyView{}, ErrKeyNotFound
+	}
+	if !key.Usable {
+		f.stats.Rejected++
+		return KeyView{}, ErrKeyRevoked
+	}
+
+	key.Usable = false
+	f.usableKeys--
+	f.epoch++
+	f.stats.Revocations++
+	return *key, nil
 }
 
 // Keys lists every registered attestation key in registration order,
 // including revoked ones.
 func (f *ForwardedTrust) Keys() []KeyView {
-	return nil
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	keys := make([]KeyView, 0, len(f.keyOrder))
+	for _, keyID := range f.keyOrder {
+		if key, ok := f.keys[keyID]; ok {
+			keys = append(keys, *key)
+		}
+	}
+	return keys
 }
 
 // RouteIDs lists every route window in opening order.
 func (f *ForwardedTrust) RouteIDs() []string {
-	return nil
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	ids := make([]string, len(f.order))
+	copy(ids, f.order)
+	return ids
 }
 
 // RouteOf reports the public view of one route window.
 func (f *ForwardedTrust) RouteOf(routeID string) (Route, bool) {
-	return Route{}, false
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	entry, ok := f.routes[routeID]
+	if !ok {
+		return Route{}, false
+	}
+	return entry.route, true
 }
 
 // SealedCount reports how many routes have been sealed.
 func (f *ForwardedTrust) SealedCount() int {
-	return 0
+	f.mu.RLock()
+	sealed := int(f.stats.Seals)
+	f.mu.RUnlock()
+	return sealed
 }
 
 // Stats reports the counters of the guard.
 func (f *ForwardedTrust) Stats() RouteStats {
-	return RouteStats{}
+	f.mu.RLock()
+	stats := f.stats
+	f.mu.RUnlock()
+	return stats
 }
 
 // validEdgeLimits reports whether the bounds are usable.
