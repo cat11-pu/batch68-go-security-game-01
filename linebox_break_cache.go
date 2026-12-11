@@ -5,10 +5,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the line-box break cache.
 var (
 	ErrInvalidArgument   = errors.New("invalid argument")
@@ -90,16 +86,32 @@ type CacheStats struct {
 	Boxes         int
 }
 
-// runEntry keeps one text run and the state that is not public.
-type runEntry struct {
-	view        RunView
-	generation  uint64
-	breakpoints map[int]*breakEntry
-	order       []int
-	boxes       []*BoxView
+type editKey struct {
+	runID string
+	runes int
 }
 
-// breakEntry keeps one breakpoint candidate and its state.
+type editFlight struct {
+	done chan struct{}
+	view RunView
+	err  error
+}
+
+// runEntry keeps one text run and the state that is not public.
+type runEntry struct {
+	view          RunView
+	breakpoints   map[int]*breakEntry
+	order         []int
+	segment       []int
+	segmentSize   int
+	indexReady    bool
+	boxes         []BoxView
+	boxesVerified bool
+	lastReused    int
+	lastRebuilt   int
+}
+
+// breakEntry keeps one breakpoint candidate and its registration generation.
 type breakEntry struct {
 	offset     int
 	penalty    int
@@ -115,50 +127,21 @@ type BreakCache struct {
 	seq   uint64
 	runs  map[string]*runEntry
 	stats CacheStats
+
+	lastReused  int
+	lastRebuilt int
+
+	flightMu    sync.Mutex
+	editFlights map[editKey]*editFlight
 }
 
 // NewBreakCache builds an empty cache with the given bounds.
 func NewBreakCache(cfg CacheConfig) *BreakCache {
 	return &BreakCache{
-		cfg:  cfg,
-		runs: make(map[string]*runEntry),
+		cfg:         cfg,
+		runs:        make(map[string]*runEntry),
+		editFlights: make(map[editKey]*editFlight),
 	}
-}
-
-// ApplyLimits replaces the bounds without discarding registered runs.
-func (c *BreakCache) ApplyLimits(cfg CacheConfig) error {
-	return errNotImplemented
-}
-
-// Limits returns the bounds the cache was built with.
-func (c *BreakCache) Limits() CacheConfig {
-	return c.cfg
-}
-
-// RegisterRun records one text run at generation one with its rune count.
-func (c *BreakCache) RegisterRun(id string, runes int) (RunView, error) {
-	return RunView{}, errNotImplemented
-}
-
-// EditRun replaces the rune count of one text run and drops cached line boxes
-// together with breakpoints that fall outside the new length.
-func (c *BreakCache) EditRun(id string, runes int) (RunView, error) {
-	return RunView{}, errNotImplemented
-}
-
-// DropRun removes one text run with its breakpoints and line boxes.
-func (c *BreakCache) DropRun(id string) error {
-	return errNotImplemented
-}
-
-// RunInfo reports the public view of one text run.
-func (c *BreakCache) RunInfo(id string) (RunView, bool) {
-	return RunView{}, false
-}
-
-// Stats reports the counters of the cache.
-func (c *BreakCache) Stats() CacheStats {
-	return CacheStats{}
 }
 
 // validCacheConfig reports whether the bounds are usable.
@@ -167,4 +150,165 @@ func validCacheConfig(cfg CacheConfig) bool {
 		cfg.MaxBreakpoints > 0 &&
 		cfg.MaxWidth > 0 &&
 		cfg.MaxComparePerLayout > 0
+}
+
+func (c *BreakCache) rejectLocked(err error) error {
+	c.stats.Rejected++
+	return err
+}
+
+func (c *BreakCache) snapshotStatsLocked() CacheStats {
+	stats := c.stats
+	stats.Runs = len(c.runs)
+	breakpointCount := 0
+	boxCount := 0
+	for _, run := range c.runs {
+		breakpointCount += len(run.breakpoints)
+		boxCount += len(run.boxes)
+	}
+	stats.Breakpoints = breakpointCount
+	stats.Boxes = boxCount
+	return stats
+}
+
+func (r *runEntry) clearBoxesLocked() {
+	r.boxes = nil
+	r.view.Boxes = 0
+	r.boxesVerified = false
+	r.lastReused = 0
+	r.lastRebuilt = 0
+}
+
+// ApplyLimits replaces the bounds without discarding registered runs.
+func (c *BreakCache) ApplyLimits(cfg CacheConfig) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !validCacheConfig(cfg) {
+		return c.rejectLocked(ErrInvalidArgument)
+	}
+	c.cfg = cfg
+	return nil
+}
+
+// Limits returns the bounds the cache was built with.
+func (c *BreakCache) Limits() CacheConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg
+}
+
+// RegisterRun records one text run at generation one with its rune count.
+func (c *BreakCache) RegisterRun(id string, runes int) (RunView, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if id == "" || runes <= 0 {
+		return RunView{}, c.rejectLocked(ErrInvalidArgument)
+	}
+	if _, exists := c.runs[id]; exists {
+		return RunView{}, c.rejectLocked(ErrRunExists)
+	}
+	if len(c.runs) >= c.cfg.MaxRuns {
+		return RunView{}, c.rejectLocked(ErrRunCap)
+	}
+
+	run := &runEntry{
+		view: RunView{
+			RunID:      id,
+			Generation: 1,
+			Runes:      runes,
+		},
+		breakpoints: make(map[int]*breakEntry),
+	}
+	c.runs[id] = run
+	c.seq++
+	c.stats.Inserts++
+	return run.view, nil
+}
+
+// EditRun replaces the rune count of one text run and drops cached line boxes
+// together with breakpoints that fall outside the new length. Concurrent calls
+// carrying the same identical edit share one in-flight ledger transition.
+func (c *BreakCache) EditRun(id string, runes int) (RunView, error) {
+	key := editKey{runID: id, runes: runes}
+
+	c.flightMu.Lock()
+	if flight, ok := c.editFlights[key]; ok {
+		c.flightMu.Unlock()
+		<-flight.done
+		return flight.view, flight.err
+	}
+	flight := &editFlight{done: make(chan struct{})}
+	c.editFlights[key] = flight
+	c.flightMu.Unlock()
+
+	c.mu.Lock()
+	view, err := c.editRunLocked(id, runes)
+	c.mu.Unlock()
+
+	c.flightMu.Lock()
+	delete(c.editFlights, key)
+	flight.view = view
+	flight.err = err
+	close(flight.done)
+	c.flightMu.Unlock()
+
+	return view, err
+}
+
+func (c *BreakCache) editRunLocked(id string, runes int) (RunView, error) {
+	run, ok := c.runs[id]
+	if !ok {
+		return RunView{}, c.rejectLocked(ErrRunMissing)
+	}
+	if runes <= 0 {
+		return RunView{}, c.rejectLocked(ErrInvalidArgument)
+	}
+
+	run.clearBoxesLocked()
+	for offset := range run.breakpoints {
+		if offset >= runes {
+			delete(run.breakpoints, offset)
+		}
+	}
+	run.invalidateIndexLocked()
+
+	run.view.Runes = runes
+	run.view.Generation++
+	run.view.Breakpoints = len(run.breakpoints)
+	c.seq++
+	c.stats.Edits++
+	return run.view, nil
+}
+
+// DropRun removes one text run with its breakpoints and line boxes.
+func (c *BreakCache) DropRun(id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, ok := c.runs[id]; !ok {
+		return c.rejectLocked(ErrRunMissing)
+	}
+	delete(c.runs, id)
+	c.seq++
+	c.stats.Drops++
+	return nil
+}
+
+// RunInfo reports the public view of one text run.
+func (c *BreakCache) RunInfo(id string) (RunView, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	run, ok := c.runs[id]
+	if !ok {
+		return RunView{}, false
+	}
+	return run.view, true
+}
+
+// Stats reports the counters of the cache.
+func (c *BreakCache) Stats() CacheStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.snapshotStatsLocked()
 }
