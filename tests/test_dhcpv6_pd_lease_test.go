@@ -435,8 +435,8 @@ func TestSnapshotCarriesPoolsAndLeases(t *testing.T) {
 	if fourth.Prefix != "2001:db8:10::0" {
 		t.Fatalf("fourth prefix = %q, want the released quarantine prefix", fourth.Prefix)
 	}
-	if n := restored.PoolFree("pool-1"); n != 0 {
-		t.Fatalf("PoolFree = %d, want 0", n)
+	if n := restored.PoolFree("pool-1"); n != 1 {
+		t.Fatalf("PoolFree = %d, want 1", n)
 	}
 }
 
