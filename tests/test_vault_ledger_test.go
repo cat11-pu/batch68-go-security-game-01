@@ -26,7 +26,7 @@ func newVault(t *testing.T) *impl.VaultLedger {
 
 func mustPutEntry(t *testing.T, vault *impl.VaultLedger, entry string, version uint64, cipher string) impl.PutReceipt {
 	t.Helper()
-	receipt, err := vault.PutEntry(entry, version, 1, []byte(cipher))
+	receipt, err := vault.PutEntry(entry, version, vault.CurrentKeyEpoch(), []byte(cipher))
 	if err != nil {
 		t.Fatalf("PutEntry(%s, %d): %v", entry, version, err)
 	}
