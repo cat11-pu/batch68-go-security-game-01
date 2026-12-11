@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the parallax composer.
 var (
@@ -88,6 +85,8 @@ type layerRow struct {
 	segments        []SegmentView
 	rateOriginX     int64
 	rateOriginPhase int
+	segStart        int
+	segCount        int
 }
 
 // ParallaxComposer composes parallax layers from a camera position through a
@@ -95,12 +94,14 @@ type layerRow struct {
 type ParallaxComposer struct {
 	cfg ComposerLimits
 
-	mu       sync.Mutex
-	cameraX  int
-	span     int
-	lastScan int64
-	layers   map[string]*layerRow
-	stats    ComposerStats
+	mu        sync.Mutex
+	cameraX   int
+	span      int
+	lastScan  int64
+	layers    map[string]*layerRow
+	rows      []*layerRow
+	rowsDirty bool
+	stats     ComposerStats
 }
 
 // NewParallaxComposer builds an empty composer with the given bounds. The
@@ -115,31 +116,220 @@ func NewParallaxComposer(cfg ComposerLimits) *ParallaxComposer {
 
 // ApplyLimits replaces the composer bounds.
 func (c *ParallaxComposer) ApplyLimits(cfg ComposerLimits) error {
-	return errNotImplemented
+	if !validComposerLimits(cfg) {
+		return ErrInvalidArgument
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.cfg = cfg
+	if c.layers == nil {
+		c.layers = make(map[string]*layerRow)
+	}
+	if c.span <= 0 {
+		c.span = cfg.MaxCameraSpan
+	}
+	if c.span > cfg.MaxCameraSpan {
+		c.span = cfg.MaxCameraSpan
+	}
+	for _, row := range c.rows {
+		strip := row.view.StripTiles * cfg.TileWidth
+		if strip <= 0 {
+			continue
+		}
+		row.rateOriginPhase = positiveMod(row.rateOriginPhase, strip)
+		row.view.Phase = phaseFrom(row.rateOriginX, row.rateOriginPhase, row.view.RatePPM, c.cameraX, strip)
+		if row.view.Composed {
+			c.layoutRowLocked(row)
+		}
+	}
+	return nil
 }
 
 // Limits returns the bounds the composer was built with.
 func (c *ParallaxComposer) Limits() ComposerLimits {
-	return ComposerLimits{}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cfg
 }
 
 // BindLayer records one parallax layer at generation one with the given depth,
 // rate and strip length.
 func (c *ParallaxComposer) BindLayer(id string, depth, ratePPM, stripTiles int) (LayerView, error) {
-	return LayerView{}, errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if id == "" || c.cfg.MaxLayers <= 0 {
+		return LayerView{}, c.rejectLocked(ErrInvalidArgument)
+	}
+	if depth < 0 {
+		return LayerView{}, c.rejectLocked(ErrDepthRange)
+	}
+	if ratePPM < 0 || ratePPM > rateScale {
+		return LayerView{}, c.rejectLocked(ErrRateRange)
+	}
+	if stripTiles <= 0 || stripTiles > c.cfg.MaxStripTiles {
+		return LayerView{}, c.rejectLocked(ErrStripRange)
+	}
+	if _, ok := c.layers[id]; ok {
+		return LayerView{}, c.rejectLocked(ErrLayerExists)
+	}
+	if len(c.rows) >= c.cfg.MaxLayers {
+		return LayerView{}, c.rejectLocked(ErrLayerCap)
+	}
+
+	row := &layerRow{
+		view: LayerView{
+			LayerID:    id,
+			Depth:      depth,
+			Generation: 1,
+			RatePPM:    ratePPM,
+			StripTiles: stripTiles,
+		},
+		rateOriginX: int64(c.cameraX),
+	}
+	if c.layers == nil {
+		c.layers = make(map[string]*layerRow)
+	}
+	c.layers[id] = row
+	c.rows = append(c.rows, row)
+	c.rowsDirty = true
+	c.stats.Bound++
+	c.stats.Layers = len(c.rows)
+	return row.view, nil
 }
 
 // UnbindLayer drops one layer and its visible segments.
 func (c *ParallaxComposer) UnbindLayer(id string) error {
-	return errNotImplemented
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	row, ok := c.layers[id]
+	if !ok {
+		return c.rejectLocked(ErrLayerMissing)
+	}
+	delete(c.layers, id)
+	for i, candidate := range c.rows {
+		if candidate == row {
+			copy(c.rows[i:], c.rows[i+1:])
+			c.rows[len(c.rows)-1] = nil
+			c.rows = c.rows[:len(c.rows)-1]
+			break
+		}
+	}
+	c.stats.Unbound++
+	c.stats.Layers = len(c.rows)
+	return nil
 }
 
 // Layer returns the public view of one layer.
 func (c *ParallaxComposer) Layer(id string) (LayerView, bool) {
-	return LayerView{}, false
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	row, ok := c.layers[id]
+	if !ok {
+		return LayerView{}, false
+	}
+	return row.view, true
 }
 
 // Layers returns every layer ordered by depth and then identifier.
 func (c *ParallaxComposer) Layers() []LayerView {
-	return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	rows := c.sortedRowsLocked()
+	out := make([]LayerView, len(rows))
+	for i, row := range rows {
+		out[i] = row.view
+	}
+	return out
+}
+
+const rateScale = 1_000_000
+
+func validComposerLimits(cfg ComposerLimits) bool {
+	if cfg.MaxLayers <= 0 || cfg.MaxStripTiles <= 0 || cfg.TileWidth <= 0 ||
+		cfg.MaxCameraSpan <= 0 || cfg.MaxScansPerFrame <= 0 {
+		return false
+	}
+	maxInt := int(^uint(0) >> 1)
+	return cfg.MaxStripTiles <= maxInt/cfg.TileWidth
+}
+
+func (c *ParallaxComposer) rejectLocked(err error) error {
+	c.stats.Rejected++
+	return err
+}
+
+func (c *ParallaxComposer) layoutRowLocked(row *layerRow) {
+	strip := row.view.StripTiles * c.cfg.TileWidth
+	if strip > 0 {
+		row.view.Phase = positiveMod(row.view.Phase, strip)
+	}
+	start, count := visibleLayout(c.cfg.TileWidth, row.view.StripTiles, row.view.Seam, row.view.Phase, c.span)
+	row.segStart = start
+	row.segCount = count
+	row.view.VisibleSegments = count
+}
+
+func (c *ParallaxComposer) sortedRowsLocked() []*layerRow {
+	if c.rowsDirty {
+		sort.Slice(c.rows, func(i, j int) bool {
+			if c.rows[i].view.Depth != c.rows[j].view.Depth {
+				return c.rows[i].view.Depth < c.rows[j].view.Depth
+			}
+			return c.rows[i].view.LayerID < c.rows[j].view.LayerID
+		})
+		c.rowsDirty = false
+	}
+	return c.rows
+}
+
+func positiveMod(value, modulus int) int {
+	if modulus <= 0 {
+		return 0
+	}
+	r := value % modulus
+	if r < 0 {
+		r += modulus
+	}
+	return r
+}
+
+func phaseFrom(originX int64, originPhase, ratePPM, cameraX, strip int) int {
+	delta := int64(cameraX) - originX
+	scaled := floorMulDiv(delta, int64(ratePPM), rateScale)
+	return positiveMod(originPhase+int(scaled), strip)
+}
+
+func floorMulDiv(value, multiplier, divisor int64) int64 {
+	product := value * multiplier
+	quotient := product / divisor
+	if product%divisor != 0 && product < 0 {
+		quotient--
+	}
+	return quotient
+}
+
+func visibleLayout(tileWidth, stripTiles, seam, phase, span int) (start, count int) {
+	if tileWidth <= 0 || stripTiles <= 0 {
+		return 0, 0
+	}
+	offset := positiveMod(phase, tileWidth)
+	count = (offset + span + tileWidth - 1) / tileWidth
+	endTile := (phase + span) / tileWidth
+	start = positiveMod(endTile+seam, stripTiles)
+	return start, count
+}
+
+func segmentAt(row *layerRow, tileWidth, start, ordinal int) SegmentView {
+	index := positiveMod(start+ordinal, row.view.StripTiles)
+	return SegmentView{
+		LayerID:    row.view.LayerID,
+		Ordinal:    ordinal,
+		SourceX:    index * tileWidth,
+		Wrapped:    index == row.view.StripTiles-1,
+		Generation: row.view.Generation,
+	}
 }
