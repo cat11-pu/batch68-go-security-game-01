@@ -5,10 +5,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the audit anchor desk.
 var (
 	ErrInvalidArgument  = errors.New("invalid argument")
@@ -129,11 +125,14 @@ type DeskStats struct {
 type segmentEntry struct {
 	view       SegmentView
 	rootDigest string
+	root       [32]byte
 }
 
 // entryEntry keeps one chained audit entry.
 type entryEntry struct {
-	view EntryView
+	view        EntryView
+	payloadHash [32]byte
+	digest      [32]byte
 }
 
 // anchorEntry keeps one anchor checkpoint.
@@ -187,46 +186,121 @@ func NewAuditAnchorDesk(cfg DeskLimits) *AuditAnchorDesk {
 
 // ApplyRules replaces the bounds of the desk.
 func (d *AuditAnchorDesk) ApplyRules(cfg DeskLimits) error {
-	return errNotImplemented
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !validLimits(cfg) {
+		d.stats.Rejected++
+		return ErrInvalidArgument
+	}
+	d.cfg = cfg
+	d.payloadBudget = cfg.MaxPayloadBytes
+	return nil
 }
 
 // Rules returns the bounds the desk was built with.
 func (d *AuditAnchorDesk) Rules() DeskLimits {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.cfg
 }
 
 // SetPayloadBudget replaces the desk-wide accepted payload budget.
 func (d *AuditAnchorDesk) SetPayloadBudget(bytes int) error {
-	return errNotImplemented
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if bytes <= 0 {
+		d.stats.Rejected++
+		return ErrInvalidArgument
+	}
+	d.payloadBudget = bytes
+	return nil
 }
 
 // PayloadUsage reports the accepted payload total and the committed budget.
 func (d *AuditAnchorDesk) PayloadUsage() (int64, int) {
-	return 0, 0
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.payloadBytes, d.payloadBudget
 }
 
 // OpenSegment starts the next audit segment at the current anchor
 // generation.
 func (d *AuditAnchorDesk) OpenSegment(segmentID uint64) (SegmentView, error) {
-	return SegmentView{}, errNotImplemented
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if segmentID == 0 {
+		d.stats.Rejected++
+		return SegmentView{}, ErrInvalidArgument
+	}
+	if _, ok := d.bySegment[segmentID]; ok {
+		d.stats.Rejected++
+		return SegmentView{}, ErrSegmentExists
+	}
+	if d.current != nil && d.current.view.State == SegmentOpen {
+		d.stats.Rejected++
+		return SegmentView{}, ErrSegmentOpen
+	}
+	if segmentID != uint64(len(d.segments)+1) {
+		d.stats.Rejected++
+		return SegmentView{}, ErrSegmentOrder
+	}
+	if len(d.segments) >= d.cfg.MaxSegments {
+		d.stats.Rejected++
+		return SegmentView{}, ErrSegmentCap
+	}
+	segment := &segmentEntry{view: SegmentView{
+		SegmentID:  segmentID,
+		Generation: segmentID,
+		State:      SegmentOpen,
+	}}
+	d.segments = append(d.segments, segment)
+	d.bySegment[segmentID] = segment
+	d.current = segment
+	d.stats.Segments = len(d.segments)
+	return segment.view, nil
 }
 
 // SegmentInfo reports the public view of one segment.
 func (d *AuditAnchorDesk) SegmentInfo(segmentID uint64) (SegmentView, bool) {
-	return SegmentView{}, false
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	segment, ok := d.bySegment[segmentID]
+	if !ok {
+		return SegmentView{}, false
+	}
+	return segment.view, true
 }
 
 // ListSegments reports every segment in segment order.
 func (d *AuditAnchorDesk) ListSegments() []SegmentView {
-	return nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]SegmentView, len(d.segments))
+	for i, segment := range d.segments {
+		out[i] = segment.view
+	}
+	return out
 }
 
 // EntryCount reports how many audit entries the desk holds.
 func (d *AuditAnchorDesk) EntryCount() int {
-	return 0
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.entries)
 }
 
 // NextSeq reports the sequence the next appended entry will use.
 func (d *AuditAnchorDesk) NextSeq() uint64 {
-	return 0
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.nextSeq
+}
+
+func validLimits(cfg DeskLimits) bool {
+	return cfg.MaxSegments > 0 &&
+		cfg.MaxEntries > 0 &&
+		cfg.MaxSegmentEntries > 0 &&
+		cfg.MaxPayloadBytes > 0 &&
+		cfg.MaxAlerts > 0 &&
+		cfg.MaxComparePerAppend > 0
 }
