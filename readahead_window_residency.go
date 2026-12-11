@@ -7,10 +7,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the residency ledger.
 var (
 	ErrInvalidArgument = errors.New("invalid argument")
@@ -152,7 +148,7 @@ type WindowResidencyLedger struct {
 	seq       uint64
 	nextLease uint64
 	readers   map[string]*readerEntry
-	pages     map[string]map[int64]*pageEntry
+	detached  map[string]*readerEntry
 	leases    map[string]*leaseEntry
 	resident  int
 	stats     ResidencyStats
@@ -160,8 +156,9 @@ type WindowResidencyLedger struct {
 
 // readerEntry is one reader and the state that is not part of its public view.
 type readerEntry struct {
-	view  ReaderView
-	lease map[string]bool
+	view   ReaderView
+	active []*leaseEntry
+	pages  []*pageEntry
 }
 
 // pageEntry is one tracked page.
@@ -171,8 +168,7 @@ type pageEntry struct {
 
 // leaseEntry is one window lease.
 type leaseEntry struct {
-	view   LeaseView
-	reader string
+	view LeaseView
 }
 
 // NewWindowResidencyLedger builds an empty ledger with the given limits.
@@ -182,7 +178,7 @@ func NewWindowResidencyLedger(limits ResidencyLimits) *WindowResidencyLedger {
 		seq:       1,
 		nextLease: 1,
 		readers:   make(map[string]*readerEntry),
-		pages:     make(map[string]map[int64]*pageEntry),
+		detached:  make(map[string]*readerEntry),
 		leases:    make(map[string]*leaseEntry),
 	}
 }
@@ -190,12 +186,20 @@ func NewWindowResidencyLedger(limits ResidencyLimits) *WindowResidencyLedger {
 // ApplyLimits replaces the limits of the ledger. Invalid limits are rejected
 // and leave the previous limits in place.
 func (l *WindowResidencyLedger) ApplyLimits(limits ResidencyLimits) error {
-	return errNotImplemented
+	if !validResidencyLimits(limits) {
+		return ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limits = limits
+	return nil
 }
 
 // Limits returns the limits the ledger was built with.
 func (l *WindowResidencyLedger) Limits() ResidencyLimits {
-	return ResidencyLimits{}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.limits
 }
 
 // validResidencyLimits reports whether the limits are usable.
@@ -207,4 +211,90 @@ func validResidencyLimits(limits ResidencyLimits) bool {
 		limits.MaxLeasePages > 0 &&
 		limits.MaxLeasePages <= limits.MaxAheadPages &&
 		limits.PageBytes > 0
+}
+
+// pageIndex returns the index of pageNo in the reader's sorted page slice, or
+// the insertion point (with ok == false) when the page is not tracked.
+func (r *readerEntry) pageIndex(pageNo int64) (int, bool) {
+	pages := r.pages
+	lo, hi := 0, len(pages)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		switch {
+		case pages[mid].view.PageNo < pageNo:
+			lo = mid + 1
+		case pages[mid].view.PageNo > pageNo:
+			hi = mid
+		default:
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+// lookupPage returns the tracked page entry for pageNo.
+func (r *readerEntry) lookupPage(pageNo int64) (*pageEntry, bool) {
+	if idx, ok := r.pageIndex(pageNo); ok {
+		return r.pages[idx], true
+	}
+	return nil, false
+}
+
+// insertPage keeps the reader pages sorted by page number.
+func (r *readerEntry) insertPage(entry *pageEntry) {
+	idx, ok := r.pageIndex(entry.view.PageNo)
+	if ok {
+		r.pages[idx] = entry
+		return
+	}
+	r.pages = append(r.pages, nil)
+	copy(r.pages[idx+1:], r.pages[idx:])
+	r.pages[idx] = entry
+}
+
+// removePage drops one page while keeping the slice sorted.
+func (r *readerEntry) removePage(pageNo int64) bool {
+	idx, ok := r.pageIndex(pageNo)
+	if !ok {
+		return false
+	}
+	copy(r.pages[idx:], r.pages[idx+1:])
+	r.pages[len(r.pages)-1] = nil
+	r.pages = r.pages[:len(r.pages)-1]
+	return true
+}
+
+// overlapsActive reports whether [startPage, startPage+pages) overlaps an
+// active lease of the reader. Active leases are kept in page order.
+func (r *readerEntry) overlapsActive(startPage int64, pages int) bool {
+	endPage := startPage + int64(pages)
+	for _, lease := range r.active {
+		leaseEnd := lease.view.StartPage + int64(lease.view.Pages)
+		if lease.view.StartPage >= endPage {
+			return false
+		}
+		if startPage < leaseEnd {
+			return true
+		}
+	}
+	return false
+}
+
+// reject records a rejected operation.
+func (l *WindowResidencyLedger) reject() {
+	l.stats.Rejected++
+}
+
+// classifyDirection maps a cursor move to a direction. A move to the page
+// directly after the cursor is forward, a move to an earlier page is rewind
+// and any other move is a jump.
+func classifyDirection(cursor, pageNo int64) string {
+	switch {
+	case pageNo == cursor+1:
+		return DirForward
+	case pageNo < cursor:
+		return DirRewind
+	default:
+		return DirJump
+	}
 }
