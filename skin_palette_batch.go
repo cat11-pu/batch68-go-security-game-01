@@ -5,10 +5,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the skin palette ledger.
 var (
 	ErrInvalidArgument  = errors.New("invalid argument")
@@ -92,24 +88,35 @@ type PaletteStats struct {
 	Compares   int64
 }
 
-// palettePage keeps the leases of one palette page.
-type palettePage struct {
-	view   PageView
-	blocks map[string]int
+// leaseRecord is the authoritative internal bone-block lease.
+type leaseRecord struct {
+	characterID    string
+	page           int
+	offset         int
+	length         int
+	pageGeneration uint64
+	epoch          uint64
+	compared       int
 }
 
-// characterEntry keeps one character and its bone block.
+// palettePage keeps the leases of one palette page.
+type palettePage struct {
+	view     PageView
+	leases   map[string]*leaseRecord
+	ordered  []*leaseRecord
+	occupied []uint64
+}
+
+// characterEntry keeps one character and its current bone block.
 type characterEntry struct {
 	view  CharacterView
-	block BoneBlockView
-	bound bool
+	lease *leaseRecord
 }
 
 // SkinPaletteLedger tracks palette pages, bone block leases and the palette
 // epoch of a skinned character set.
 type SkinPaletteLedger struct {
-	limits SkinLimits
-
+	limits     SkinLimits
 	mu         sync.Mutex
 	epoch      uint64
 	characters map[string]*characterEntry
@@ -127,79 +134,282 @@ func NewSkinPaletteLedger(limits SkinLimits) *SkinPaletteLedger {
 	}
 }
 
+func validSkinLimits(limits SkinLimits) bool {
+	return limits.MaxCharacters > 0 &&
+		limits.MaxPages > 0 &&
+		limits.MaxBonesPerCharacter > 0 &&
+		limits.MaxPageSlots > 0 &&
+		limits.MaxComparePerBind > 0
+}
+
+func (l *SkinPaletteLedger) rejectLocked(err error) error {
+	l.stats.Rejected++
+	return err
+}
+
+func validateEpochToken(epoch uint64) error {
+	if epoch == 0 {
+		return ErrInvalidArgument
+	}
+	return nil
+}
+
+func (l *SkinPaletteLedger) requireCurrentEpochLocked(epoch uint64) error {
+	if epoch != l.epoch {
+		return ErrStaleEpoch
+	}
+	return nil
+}
+
+func (l *SkinPaletteLedger) characterViewLocked(character *characterEntry) CharacterView {
+	view := character.view
+	if character.lease == nil {
+		view.Bound = false
+		view.Page = -1
+		view.Offset = -1
+		return view
+	}
+
+	lease := character.lease
+	view.Bound = true
+	view.Page = lease.page
+	view.Offset = lease.offset
+	view.Epoch = lease.epoch
+	view.Bones = character.view.Bones
+	return view
+}
+
+func (l *SkinPaletteLedger) leaseViewLocked(lease *leaseRecord) BoneBlockView {
+	return BoneBlockView{
+		CharacterID:    lease.characterID,
+		Page:           lease.page,
+		Offset:         lease.offset,
+		Length:         lease.length,
+		PageGeneration: lease.pageGeneration,
+		Epoch:          lease.epoch,
+		Compared:       lease.compared,
+	}
+}
+
 // ApplyLimits replaces the bounds of the ledger. A rejected replacement
 // leaves the previous bounds in force.
 func (l *SkinPaletteLedger) ApplyLimits(limits SkinLimits) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !validSkinLimits(limits) {
+		return l.rejectLocked(ErrInvalidArgument)
+	}
+	l.limits = limits
+	return nil
 }
 
 // Limits returns the bounds the ledger was built with.
 func (l *SkinPaletteLedger) Limits() SkinLimits {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.limits
 }
 
 // OpenCharacter records a skinned character with its skeleton bone count.
 // A fresh character holds no bone block.
 func (l *SkinPaletteLedger) OpenCharacter(id string, bones int) (CharacterView, error) {
-	return CharacterView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if id == "" {
+		return CharacterView{}, l.rejectLocked(ErrInvalidArgument)
+	}
+	if bones <= 0 {
+		return CharacterView{}, l.rejectLocked(ErrInvalidArgument)
+	}
+	if bones > l.limits.MaxBonesPerCharacter {
+		return CharacterView{}, l.rejectLocked(ErrBoneLimit)
+	}
+	if _, exists := l.characters[id]; exists {
+		return CharacterView{}, l.rejectLocked(ErrCharacterExists)
+	}
+	if len(l.characters) >= l.limits.MaxCharacters {
+		return CharacterView{}, l.rejectLocked(ErrCharacterCap)
+	}
+
+	character := &characterEntry{
+		view: CharacterView{
+			CharacterID: id,
+			Bones:       bones,
+			Page:        -1,
+			Offset:      -1,
+			Epoch:       l.epoch,
+			Bound:       false,
+		},
+	}
+	l.characters[id] = character
+	l.stats.Opened++
+	return l.characterViewLocked(character), nil
 }
 
 // CloseCharacter drops one character. A character that still holds a bone
 // block cannot be closed.
 func (l *SkinPaletteLedger) CloseCharacter(id string) (CharacterView, error) {
-	return CharacterView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	character, exists := l.characters[id]
+	if !exists {
+		return CharacterView{}, l.rejectLocked(ErrCharacterMissing)
+	}
+	if character.lease != nil {
+		return CharacterView{}, l.rejectLocked(ErrBlockLeased)
+	}
+
+	view := l.characterViewLocked(character)
+	delete(l.characters, id)
+	l.stats.Closed++
+	return view, nil
 }
 
 // SetBoneCount changes the skeleton bone count of one character before it is
 // bound to a palette page.
 func (l *SkinPaletteLedger) SetBoneCount(id string, bones int, epoch uint64) (CharacterView, error) {
-	return CharacterView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if err := validateEpochToken(epoch); err != nil {
+		return CharacterView{}, l.rejectLocked(err)
+	}
+	character, exists := l.characters[id]
+	if !exists {
+		return CharacterView{}, l.rejectLocked(ErrCharacterMissing)
+	}
+	if err := l.requireCurrentEpochLocked(epoch); err != nil {
+		return CharacterView{}, l.rejectLocked(err)
+	}
+	if character.lease != nil {
+		return CharacterView{}, l.rejectLocked(ErrBlockLeased)
+	}
+	if bones <= 0 {
+		return CharacterView{}, l.rejectLocked(ErrInvalidArgument)
+	}
+	if bones > l.limits.MaxBonesPerCharacter {
+		return CharacterView{}, l.rejectLocked(ErrBoneLimit)
+	}
+
+	character.view.Bones = bones
+	character.view.Epoch = epoch
+	return l.characterViewLocked(character), nil
 }
 
 // CharacterInfo returns the public view of one character.
 func (l *SkinPaletteLedger) CharacterInfo(id string) (CharacterView, bool) {
-	return CharacterView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	character, exists := l.characters[id]
+	if !exists {
+		return CharacterView{}, false
+	}
+	return l.characterViewLocked(character), true
 }
 
 // ListCharacters returns every character in identifier order.
 func (l *SkinPaletteLedger) ListCharacters() []CharacterView {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	ids := make([]string, 0, len(l.characters))
+	for id := range l.characters {
+		ids = append(ids, id)
+	}
+	sortStrings(ids)
+
+	views := make([]CharacterView, 0, len(ids))
+	for _, id := range ids {
+		views = append(views, l.characterViewLocked(l.characters[id]))
+	}
+	return views
 }
 
 // CharacterBones reports the skeleton bone count of one character.
 func (l *SkinPaletteLedger) CharacterBones(id string) (int, bool) {
-	return 0, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	character, exists := l.characters[id]
+	if !exists {
+		return 0, false
+	}
+	return character.view.Bones, true
 }
 
 // AdvanceEpoch moves the ledger to a newer palette epoch. Blocks leased under
 // older epochs stay readable but no longer accept writes.
 func (l *SkinPaletteLedger) AdvanceEpoch(epoch uint64) (EpochView, error) {
-	return EpochView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if epoch == 0 {
+		return EpochView{}, l.rejectLocked(ErrInvalidArgument)
+	}
+	if epoch < l.epoch {
+		return EpochView{}, l.rejectLocked(ErrStaleEpoch)
+	}
+	if epoch == l.epoch {
+		return l.epochViewLocked(), nil
+	}
+
+	l.epoch = epoch
+	return l.epochViewLocked(), nil
+}
+
+func (l *SkinPaletteLedger) epochViewLocked() EpochView {
+	bound := 0
+	activePages := 0
+	for _, character := range l.characters {
+		if character.lease != nil {
+			bound++
+		}
+	}
+	for _, page := range l.pages {
+		if !page.view.Retired {
+			activePages++
+		}
+	}
+	return EpochView{
+		Epoch:      l.epoch,
+		Characters: len(l.characters),
+		Bound:      bound,
+		Pages:      activePages,
+	}
 }
 
 // CurrentEpoch reports the palette epoch of the ledger.
 func (l *SkinPaletteLedger) CurrentEpoch() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.epoch
 }
 
 // BonesUsed reports the bones held by every bound character.
 func (l *SkinPaletteLedger) BonesUsed() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	used := 0
+	for _, character := range l.characters {
+		if character.lease != nil {
+			used += character.lease.length
+		}
+	}
+	return used
 }
 
 // Stats reports the counters of the ledger.
 func (l *SkinPaletteLedger) Stats() PaletteStats {
-	return PaletteStats{}
-}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
-// ExportLedger exports the pages, character bindings, epoch and counters as an
-// opaque byte string. The encoding is not part of the API contract.
-func (l *SkinPaletteLedger) ExportLedger() ([]byte, error) {
-	return nil, errNotImplemented
-}
-
-// LoadLedger replaces the whole ledger with an opaque export after validating
-// the complete payload. A malformed payload leaves the ledger untouched.
-func (l *SkinPaletteLedger) LoadLedger(data []byte) error {
-	return errNotImplemented
+	stats := l.stats
+	stats.Characters = len(l.characters)
+	stats.Pages = len(l.pages)
+	return stats
 }
