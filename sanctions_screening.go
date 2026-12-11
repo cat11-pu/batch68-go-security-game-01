@@ -3,12 +3,10 @@ package task
 import (
 	"encoding/json"
 	"errors"
+	"sort"
+	"strings"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the screening ledger.
 var (
@@ -117,17 +115,25 @@ type LedgerStats struct {
 	CandidateCaps int
 }
 
+type publicationKey struct {
+	list    string
+	version int
+}
+
 // publicationEntry is one retained watchlist version and its entry index.
 type publicationEntry struct {
 	view    PublicationView
 	entries []SanctionEntry
 	byID    map[string]struct{}
+	byName  map[string][]int
 }
 
 // accountEntry is one enrolled account and its case identifiers.
 type accountEntry struct {
 	view    AccountView
 	caseIDs []string
+	pending int
+	blocked int
 }
 
 // caseEntry is one screening case.
@@ -138,11 +144,13 @@ type caseEntry struct {
 // ScreeningLedger screens enrolled accounts against versioned watchlists and
 // tracks adjudication cases.
 type ScreeningLedger struct {
-	limits       Limits
+	limits Limits
+
 	mu           sync.Mutex
 	seq          uint64
 	revision     int
-	publications map[string]*publicationEntry
+	publications map[publicationKey]*publicationEntry
+	latest       map[string]*publicationEntry
 	current      map[string]*publicationEntry
 	accounts     map[string]*accountEntry
 	cases        map[string]*caseEntry
@@ -153,7 +161,8 @@ type ScreeningLedger struct {
 func NewScreeningLedger(limits Limits) *ScreeningLedger {
 	return &ScreeningLedger{
 		limits:       limits,
-		publications: make(map[string]*publicationEntry),
+		publications: make(map[publicationKey]*publicationEntry),
+		latest:       make(map[string]*publicationEntry),
 		current:      make(map[string]*publicationEntry),
 		accounts:     make(map[string]*accountEntry),
 		cases:        make(map[string]*caseEntry),
@@ -162,54 +171,191 @@ func NewScreeningLedger(limits Limits) *ScreeningLedger {
 
 // ApplyLimits replaces the limits of the ledger.
 func (l *ScreeningLedger) ApplyLimits(limits Limits) error {
-	return errNotImplemented
+	if !validLimits(limits) {
+		return ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limits = limits
+	return nil
 }
 
 // Limits returns the limits the ledger was built with.
 func (l *ScreeningLedger) Limits() Limits {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.limits
 }
 
 // EnrollAccount registers one account with its screening identity.
 func (l *ScreeningLedger) EnrollAccount(account, name, country string) (AccountView, error) {
-	return AccountView{}, errNotImplemented
+	if strings.TrimSpace(account) == "" || strings.TrimSpace(name) == "" || strings.TrimSpace(country) == "" {
+		return AccountView{}, ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if _, ok := l.accounts[account]; ok {
+		return AccountView{}, ErrAccountExists
+	}
+	if len(l.accounts) >= l.limits.MaxAccounts {
+		return AccountView{}, ErrAccountCap
+	}
+
+	entry := &accountEntry{
+		view: AccountView{
+			ID:      account,
+			Name:    name,
+			Country: country,
+			State:   AccountClear,
+		},
+	}
+	l.accounts[account] = entry
+	l.stats.Accounts = len(l.accounts)
+	return entry.view, nil
 }
 
 // Account returns the public view of one account.
 func (l *ScreeningLedger) Account(account string) (AccountView, bool) {
-	return AccountView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.accounts[account]
+	if !ok {
+		return AccountView{}, false
+	}
+	return entry.view, true
 }
 
 // Accounts lists every enrolled account in ascending order.
 func (l *ScreeningLedger) Accounts() []AccountView {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ids := make([]string, 0, len(l.accounts))
+	for id := range l.accounts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]AccountView, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, l.accounts[id].view)
+	}
+	return out
 }
 
 // MatchCount reports how many list matches one account accumulated.
 func (l *ScreeningLedger) MatchCount(account string) (int, error) {
-	return 0, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.accounts[account]
+	if !ok {
+		return 0, ErrAccountUnknown
+	}
+	total := 0
+	for _, id := range entry.caseIDs {
+		if c, ok := l.cases[id]; ok {
+			total += c.view.Matches
+		}
+	}
+	return total, nil
 }
 
 // Revision reports the watchlist revision the ledger is working against.
 func (l *ScreeningLedger) Revision() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.revision
 }
 
 // Stats reports the counters of the ledger.
 func (l *ScreeningLedger) Stats() LedgerStats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.stats
 }
 
 // ExportLedger exports watchlists, accounts, cases and counters as one opaque
 // byte string.
 func (l *ScreeningLedger) ExportLedger() ([]byte, error) {
-	return nil, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	state := screeningState{
+		Limits:   l.limits,
+		Seq:      l.seq,
+		Revision: l.revision,
+		Stats:    l.stats,
+	}
+
+	pubs := make([]*publicationEntry, 0, len(l.publications))
+	for _, pub := range l.publications {
+		pubs = append(pubs, pub)
+	}
+	sort.Slice(pubs, func(i, j int) bool {
+		if pubs[i].view.List != pubs[j].view.List {
+			return pubs[i].view.List < pubs[j].view.List
+		}
+		return pubs[i].view.Version < pubs[j].view.Version
+	})
+	state.Publications = make([]statePublication, 0, len(pubs))
+	for _, pub := range pubs {
+		state.Publications = append(state.Publications, statePublication{
+			View:    pub.view,
+			Entries: copySanctionEntries(pub.entries),
+		})
+	}
+
+	accountIDs := make([]string, 0, len(l.accounts))
+	for id := range l.accounts {
+		accountIDs = append(accountIDs, id)
+	}
+	sort.Strings(accountIDs)
+	state.Accounts = make([]AccountView, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		state.Accounts = append(state.Accounts, l.accounts[id].view)
+	}
+
+	caseIDs := make([]string, 0, len(l.cases))
+	for id := range l.cases {
+		caseIDs = append(caseIDs, id)
+	}
+	sort.Strings(caseIDs)
+	state.Cases = make([]Case, 0, len(caseIDs))
+	for _, id := range caseIDs {
+		state.Cases = append(state.Cases, l.cases[id].view)
+	}
+
+	return encodeScreeningState(state)
 }
 
 // LoadLedger validates an exported ledger as a whole and atomically replaces
 // the current state.
 func (l *ScreeningLedger) LoadLedger(data []byte) error {
-	return errNotImplemented
+	if len(data) == 0 {
+		return ErrBadLedger
+	}
+
+	var state screeningState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return ErrBadLedger
+	}
+	loaded, err := ledgerFromState(state)
+	if err != nil {
+		return ErrBadLedger
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limits = loaded.limits
+	l.seq = loaded.seq
+	l.revision = loaded.revision
+	l.publications = loaded.publications
+	l.latest = loaded.latest
+	l.current = loaded.current
+	l.accounts = loaded.accounts
+	l.cases = loaded.cases
+	l.stats = loaded.stats
+	return nil
 }
 
 // screeningState is the serialized form written by ExportLedger.
