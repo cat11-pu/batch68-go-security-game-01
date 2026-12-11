@@ -399,7 +399,7 @@ func TestQueueCapacityRejectsExcessWaiters(t *testing.T) {
 
 func TestExportGateRestoresQueuedTicketsAndLoans(t *testing.T) {
 	g := impl.NewDownstreamGate(testGateLimits())
-	bindTestLane(t, g, "orders", 2)
+	bindTestLane(t, g, "orders", 1)
 	bindTestLane(t, g, "idle", 4)
 	bindTestLane(t, g, "busy", 4)
 	reserveTestTicket(t, g, "t1", "orders", 100, 1)
