@@ -3,12 +3,10 @@ package task
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the device pairing ledger.
 var (
@@ -130,15 +128,16 @@ type PairingStats struct {
 
 // deviceEntry is one device and the sessions and credentials it owns.
 type deviceEntry struct {
-	view        DeviceView
-	sessions    map[string]bool
-	credentials map[string]bool
+	view            DeviceView
+	sessions        map[string]bool
+	credentials     map[string]bool
+	credentialOrder []string
 }
 
 // sessionEntry is one pairing session and the private ceremony bookkeeping.
 type sessionEntry struct {
-	session   PairingSession
-	claimedAt int
+	session     PairingSession
+	confirmedAt int
 }
 
 // credentialEntry is one minted device credential.
@@ -174,53 +173,198 @@ func NewDevicePairingLedger(limits PairingLimits) *DevicePairingLedger {
 
 // Retune replaces the bounds of the ledger.
 func (l *DevicePairingLedger) Retune(limits PairingLimits) error {
-	return errNotImplemented
+	if !validPairingLimits(limits) {
+		return ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limits = limits
+	return nil
 }
 
 // Tuning returns the bounds the ledger was built with.
 func (l *DevicePairingLedger) Tuning() PairingLimits {
-	return PairingLimits{}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.limits
 }
 
 // EnrollDevice registers one device that may offer pairing sessions.
 func (l *DevicePairingLedger) EnrollDevice(device string) (DeviceView, error) {
-	return DeviceView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if device == "" {
+		return DeviceView{}, l.reject(ErrInvalidArgument)
+	}
+	if _, ok := l.devices[device]; ok {
+		return DeviceView{}, l.reject(ErrDeviceExists)
+	}
+	if len(l.devices) >= l.limits.MaxDevices {
+		return DeviceView{}, l.reject(ErrDeviceCap)
+	}
+	entry := &deviceEntry{
+		view:        DeviceView{Device: device, State: DeviceActive},
+		sessions:    make(map[string]bool),
+		credentials: make(map[string]bool),
+	}
+	l.devices[device] = entry
+	l.stats.Devices++
+	return entry.view, nil
 }
 
 // DeviceAt returns the public view of one device.
 func (l *DevicePairingLedger) DeviceAt(device string) (DeviceView, bool) {
-	return DeviceView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.devices[device]
+	if !ok {
+		return DeviceView{}, false
+	}
+	return entry.view, true
 }
 
 // RetireDevice retires one device that holds no live session and no live
 // credential.
 func (l *DevicePairingLedger) RetireDevice(device string) (DeviceView, error) {
-	return DeviceView{}, errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.devices[device]
+	if !ok {
+		return DeviceView{}, l.reject(ErrDeviceUnknown)
+	}
+	if entry.view.State == DeviceRetired {
+		return DeviceView{}, l.reject(ErrDeviceRetired)
+	}
+	if len(entry.sessions) > 0 || len(entry.credentials) > 0 {
+		return DeviceView{}, l.reject(ErrDeviceBusy)
+	}
+	entry.view.State = DeviceRetired
+	return entry.view, nil
 }
 
 // SessionAt returns the public view of one pairing session.
 func (l *DevicePairingLedger) SessionAt(id string) (PairingSession, bool) {
-	return PairingSession{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.sessions[id]
+	if !ok {
+		return PairingSession{}, false
+	}
+	l.expireLocked(entry)
+	return entry.session, true
 }
 
 // UserCodeAt returns the public view of one user code.
 func (l *DevicePairingLedger) UserCodeAt(code string) (UserCodeView, bool) {
-	return UserCodeView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id, ok := l.userCodes[code]
+	if !ok {
+		return UserCodeView{}, false
+	}
+	entry := l.sessions[id]
+	l.expireLocked(entry)
+	session := entry.session
+	return UserCodeView{Code: code, Device: session.Device, Scope: session.Scope, State: session.State}, true
 }
 
 // CredentialAt returns the public view of one device credential.
 func (l *DevicePairingLedger) CredentialAt(id string) (DeviceCredential, bool) {
-	return DeviceCredential{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.credentials[id]
+	if !ok {
+		return DeviceCredential{}, false
+	}
+	return entry.credential, true
 }
 
 // CredentialsOf lists the credentials of one device in mint order.
 func (l *DevicePairingLedger) CredentialsOf(device string) []DeviceCredential {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.devices[device]
+	if !ok {
+		return nil
+	}
+	credentials := make([]DeviceCredential, 0, len(entry.credentialOrder))
+	for _, id := range entry.credentialOrder {
+		credentials = append(credentials, l.credentials[id].credential)
+	}
+	return credentials
 }
 
 // Now reports the current logical tick.
 func (l *DevicePairingLedger) Now() int {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.now
+}
+
+// reject counts one rejected operation and returns the rejection error. The
+// caller must hold the ledger lock.
+func (l *DevicePairingLedger) reject(err error) error {
+	l.stats.Rejects++
+	return err
+}
+
+// nextID mints a unique identifier with the given prefix. The caller must
+// hold the ledger lock.
+func (l *DevicePairingLedger) nextID(prefix string) string {
+	l.seq++
+	return fmt.Sprintf("%s-%08x", prefix, l.seq)
+}
+
+// liveSessionState reports whether a session state still holds one of the
+// device's in-flight session slots.
+func liveSessionState(state string) bool {
+	switch state {
+	case SessionOffered, SessionClaimed, SessionChallenged, SessionConfirmed:
+		return true
+	}
+	return false
+}
+
+// releaseSessionLocked drops one session from its device's in-flight set. The
+// caller must hold the ledger lock.
+func (l *DevicePairingLedger) releaseSessionLocked(session PairingSession) {
+	device, ok := l.devices[session.Device]
+	if !ok {
+		return
+	}
+	delete(device.sessions, session.ID)
+	device.view.Sessions = len(device.sessions)
+}
+
+// expireLocked flips one pre-confirmation session to the expired state once
+// its lifetime has elapsed. The caller must hold the ledger lock.
+func (l *DevicePairingLedger) expireLocked(entry *sessionEntry) {
+	if !liveSessionState(entry.session.State) || entry.session.State == SessionConfirmed {
+		return
+	}
+	if l.now < entry.session.ExpiresAt {
+		return
+	}
+	entry.session.State = SessionExpired
+	l.stats.Expired++
+	l.releaseSessionLocked(entry.session)
+}
+
+// parseScope splits one space-separated scope and bounds its segment count.
+func parseScope(scope string, maxSegments int) ([]string, error) {
+	if scope == "" {
+		return nil, ErrScopeInvalid
+	}
+	segments := strings.Split(scope, " ")
+	if len(segments) > maxSegments {
+		return nil, ErrScopeInvalid
+	}
+	for _, segment := range segments {
+		if segment == "" {
+			return nil, ErrScopeInvalid
+		}
+	}
+	return segments, nil
 }
 
 // pairingPayload is the serialized form written by ExportSessions.
@@ -234,10 +378,10 @@ type pairingPayload struct {
 	Stats       PairingStats
 }
 
-// sessionPayload is one pairing session together with its private claim tick.
+// sessionPayload is one pairing session together with its private poll anchor.
 type sessionPayload struct {
-	Session   PairingSession
-	ClaimedAt int
+	Session     PairingSession
+	ConfirmedAt int
 }
 
 // marshalPairingPayload encodes one pairing payload.
