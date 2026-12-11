@@ -4,7 +4,7 @@
 
 - 模块路径：`gsb/batch69-go-infra-signature-replay-window`
 - 包名：`task`
-- 实现文件：`signature_replay_window.go`（会话表与窗口账本）、`session_epoch_registry.go`（会话建立、排空与密钥代际）、`sequence_bitmap_probe.go`（签名收单与位图观测）
+- 实现文件：`signature_replay_window.go`（会话表与窗口账本）、`session_epoch_registry.go`（会话建立、排空与密钥代际）、`sequence_bitmap_probe.go`（签名收单与位图观测）、`window_state_codec.go`（窗口状态快照与载入）
 - 核心类型：`ReplayWindowLedger`
 - 用例目录：`tests/`
 
