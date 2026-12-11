@@ -4,7 +4,7 @@
 
 - 模块路径：`gsb/batch69-go-game-audio-bus-ducking`
 - 包名：`task`
-- 实现文件：`audio_bus_ducking.go`（目标总线与边界）、`duck_lane_registry.go`（侧链登记与布防）、`duck_tick_envelope.go`（触发、按块推进、计数与整图序列化）
+- 实现文件：`audio_bus_ducking.go`（目标总线与边界）、`duck_lane_registry.go`（侧链登记与布防）、`duck_tick_envelope.go`（触发、按块推进与计数）、`duck_internal.go`（相位账本、衰减聚合与环路校验）、`duck_codec.go`（整图密封与原子载入）
 - 核心类型：`DuckGraph`
 - 用例目录：`tests/`
 

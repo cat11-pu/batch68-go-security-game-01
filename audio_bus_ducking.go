@@ -2,6 +2,8 @@ package task
 
 import (
 	"errors"
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -101,8 +103,13 @@ type DuckStats struct {
 
 // targetRow keeps the lane membership of one target bus.
 type targetRow struct {
-	view  TargetView
-	lanes map[string]bool
+	view          TargetView
+	incoming      []string
+	outgoing      []string
+	armed         int
+	active        int
+	duck          int
+	contributions map[int]int
 }
 
 // DuckGraph applies sidechain attenuation to target buses. Lanes are armed,
@@ -111,51 +118,121 @@ type targetRow struct {
 type DuckGraph struct {
 	limits DuckLimits
 
-	mu      sync.Mutex
-	epoch   uint64
-	block   int
-	targets map[string]*targetRow
-	lanes   map[string]*LaneView
-	stats   DuckStats
+	mu           sync.Mutex
+	epoch        uint64
+	block        int
+	targets      map[string]*targetRow
+	lanes        map[string]*laneState
+	active       map[string]struct{}
+	sourceBlocks map[string]int
+	stats        DuckStats
 }
 
 // NewDuckGraph builds an empty graph with the given bounds.
 func NewDuckGraph(limits DuckLimits) *DuckGraph {
 	return &DuckGraph{
-		limits:  limits,
-		epoch:   1,
-		targets: make(map[string]*targetRow),
-		lanes:   make(map[string]*LaneView),
+		limits:       limits,
+		epoch:        1,
+		targets:      make(map[string]*targetRow),
+		lanes:        make(map[string]*laneState),
+		active:       make(map[string]struct{}),
+		sourceBlocks: make(map[string]int),
 	}
 }
 
 // ApplyLimits replaces the bounds without discarding the registered graph.
 func (g *DuckGraph) ApplyLimits(limits DuckLimits) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !validDuckLimits(limits) {
+		g.stats.Rejected++
+		return ErrInvalidLimits
+	}
+	g.limits = limits
+	return nil
 }
 
 // Limits returns the bounds the graph was built with.
 func (g *DuckGraph) Limits() DuckLimits {
-	return DuckLimits{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.limits
 }
 
 // RegisterTarget records one bus that duck lanes may attenuate or use as a
 // trigger source.
 func (g *DuckGraph) RegisterTarget(bus string) (TargetView, error) {
-	return TargetView{}, errNotImplemented
+	if strings.TrimSpace(bus) == "" {
+		return TargetView{}, ErrInvalidArgument
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if _, exists := g.targets[bus]; exists {
+		g.stats.Rejected++
+		return TargetView{}, ErrTargetExists
+	}
+	if len(g.targets) >= g.limits.MaxTargets {
+		g.stats.Rejected++
+		return TargetView{}, ErrTargetCapacity
+	}
+
+	row := &targetRow{view: TargetView{BusID: bus, GraphEpoch: g.epoch}}
+	g.targets[bus] = row
+	return row.view, nil
 }
 
 // RemoveTarget removes one bus that is not used by any duck lane.
 func (g *DuckGraph) RemoveTarget(bus string) error {
-	return errNotImplemented
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	row, exists := g.targets[bus]
+	if !exists {
+		g.stats.Rejected++
+		return ErrTargetMissing
+	}
+	if len(row.incoming) != 0 || len(row.outgoing) != 0 {
+		g.stats.Rejected++
+		return ErrTargetBusy
+	}
+
+	delete(g.targets, bus)
+	delete(g.sourceBlocks, bus)
+	g.stats.Removed++
+	return nil
 }
 
 // TargetInfo reports the public view of one target bus.
 func (g *DuckGraph) TargetInfo(bus string) (TargetView, bool) {
-	return TargetView{}, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	row, exists := g.targets[bus]
+	if !exists {
+		return TargetView{}, false
+	}
+	syncTargetViewLocked(g, row, -1)
+	return row.view, true
 }
 
 // ListTargets reports every target bus ordered by identifier.
 func (g *DuckGraph) ListTargets() []TargetView {
-	return nil
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	ids := make([]string, 0, len(g.targets))
+	for bus := range g.targets {
+		ids = append(ids, bus)
+	}
+	sort.Strings(ids)
+
+	views := make([]TargetView, 0, len(ids))
+	for _, bus := range ids {
+		row := g.targets[bus]
+		syncTargetViewLocked(g, row, -1)
+		views = append(views, row.view)
+	}
+	return views
 }
