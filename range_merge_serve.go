@@ -5,10 +5,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the extent merge service.
 var (
 	ErrInvalidLimit    = errors.New("invalid merge limit")
@@ -129,6 +125,7 @@ type ExtentMergeService struct {
 	limits   MergeLimits
 	mu       sync.Mutex
 	seq      uint64
+	idSeq    uint64
 	stores   map[string]*storeEntry
 	segments map[string]*SegmentView
 	stats    MergeStats
@@ -136,12 +133,16 @@ type ExtentMergeService struct {
 
 // storeEntry is one store and the staging state behind its public view.
 type storeEntry struct {
-	view       StoreView
-	window     uint64
-	generation uint64
-	extents    map[string]*ExtentView
-	sealed     int
-	merged     int
+	view        StoreView
+	window      uint64
+	generation  uint64
+	sealed      bool
+	stagedNow   int
+	stagedTotal int
+	sealedTotal int
+	mergedTotal int
+	extents     map[Range]*ExtentView
+	segmentIDs  []string
 }
 
 // NewExtentMergeService builds an empty service with the given bounds.
@@ -156,42 +157,103 @@ func NewExtentMergeService(limits MergeLimits) *ExtentMergeService {
 
 // ApplyLimits replaces the bounds of the service after validating them.
 func (s *ExtentMergeService) ApplyLimits(limits MergeLimits) error {
-	return errNotImplemented
+	if !validMergeLimits(limits) {
+		return ErrInvalidLimit
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.limits = limits
+	return nil
 }
 
 // Limits returns the bounds the service was built with.
 func (s *ExtentMergeService) Limits() MergeLimits {
-	return MergeLimits{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.limits
 }
 
 // Generation reports the next store generation.
 func (s *ExtentMergeService) Generation() uint64 {
-	return 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
 }
 
 // StoreCount reports how many stores are registered.
 func (s *ExtentMergeService) StoreCount() int {
-	return 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.stores)
 }
 
 // SegmentCount reports how many merged segments the service holds.
 func (s *ExtentMergeService) SegmentCount() int {
-	return 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.segments)
 }
 
 // RegisterStore registers one store that can receive extents.
 func (s *ExtentMergeService) RegisterStore(id string, capacity int64) (StoreView, error) {
-	return StoreView{}, errNotImplemented
+	if id == "" || capacity <= 0 {
+		return StoreView{}, ErrInvalidLimit
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.stores[id]; ok {
+		return StoreView{}, ErrStoreExists
+	}
+	if len(s.stores) >= s.limits.MaxStores {
+		return StoreView{}, ErrStageQuota
+	}
+	entry := &storeEntry{
+		view: StoreView{
+			StoreID:    id,
+			Capacity:   capacity,
+			Phase:      StoreOpen,
+			Generation: 1,
+		},
+		window:     1,
+		generation: 1,
+		extents:    make(map[Range]*ExtentView),
+	}
+	s.stores[id] = entry
+	s.seq++
+	s.stats.Stores++
+	s.stats.Open++
+	return entry.view, nil
 }
 
 // RetireStore retires one store and releases its staging window.
 func (s *ExtentMergeService) RetireStore(id string) (StoreView, error) {
-	return StoreView{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.stores[id]
+	if !ok {
+		return StoreView{}, ErrStoreMissing
+	}
+	if entry.view.Phase == StoreRetired {
+		return StoreView{}, ErrStoreRetired
+	}
+	entry.view.Phase = StoreRetired
+	entry.view.Staged = 0
+	entry.stagedNow = 0
+	entry.sealed = false
+	entry.extents = make(map[Range]*ExtentView)
+	s.stats.Open--
+	return entry.view, nil
 }
 
 // StoreOf returns the public view of one store.
 func (s *ExtentMergeService) StoreOf(id string) (StoreView, bool) {
-	return StoreView{}, false
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.stores[id]
+	if !ok {
+		return StoreView{}, false
+	}
+	return entry.view, true
 }
 
 // validMergeLimits reports whether the bounds are usable.
