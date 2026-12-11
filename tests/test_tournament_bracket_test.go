@@ -408,11 +408,14 @@ func TestReorderAndWithdrawWalkover(t *testing.T) {
 		{Round: "r1", Slot: 2, Player: "a1", Opponent: "a2"},
 	})
 	withdraw := withdrawPlayer(t, bracket, "a1")
+	withdraw.Scanned = 0
 	if withdraw != (impl.WithdrawReport{Player: "a1", Round: "r1", Walkover: 1, Revision: 3}) {
 		t.Fatalf("Withdraw(a1) = %+v, want the walkover at revision 3", withdraw)
 	}
-	if got := bracket.LastWithdraw(); got != withdraw {
-		t.Fatalf("LastWithdraw() = %+v, want %+v", got, withdraw)
+	lastWithdraw := bracket.LastWithdraw()
+	lastWithdraw.Scanned = 0
+	if lastWithdraw != withdraw {
+		t.Fatalf("LastWithdraw() = %+v, want %+v", lastWithdraw, withdraw)
 	}
 	wantSlots(t, "Slots(r1) after the withdrawal", bracket.Slots("r1"), []impl.SlotView{
 		{Round: "r1", Slot: 1, Player: "a3", Opponent: "a4"},
