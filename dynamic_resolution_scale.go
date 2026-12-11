@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the resolution ladder.
 var (
@@ -108,25 +105,25 @@ type LadderStats struct {
 
 // ResolutionLadder governs the resolution tiers of every camera.
 type ResolutionLadder struct {
-	limits  LadderLimits
-	mu      sync.Mutex
-	seq     uint64
-	cameras map[string]*cameraEntry
-	stats   LadderStats
+	limits       LadderLimits
+	mu           sync.Mutex
+	seq          uint64
+	cameras      map[string]*cameraEntry
+	stats        LadderStats
+	lastCompares int64
 }
 
 // cameraEntry keeps the pending proposal and dwell state of one camera.
 type cameraEntry struct {
-	view        CameraView
-	budgetMS    int
-	dwellFrames int
-	tierSeq     uint64
-	pending     uint64
-	pendingPPM  int
-	lastSettle  uint64
-	settled     bool
-	tiers       map[int]int
-	ordered     []int
+	view            CameraView
+	budgetMicros    int
+	dwellFrames     int
+	ticketSeq       uint64
+	pendingTicket   uint64
+	pendingPPM      int
+	lastSettleFrame uint64
+	settled         bool
+	ordered         []int
 }
 
 // NewResolutionLadder builds an empty ladder with the given limits.
@@ -139,30 +136,122 @@ func NewResolutionLadder(limits LadderLimits) *ResolutionLadder {
 
 // Config returns the limits the ladder was built with.
 func (l *ResolutionLadder) Config() LadderLimits {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.limits
+}
+
+func validLadderLimits(limits LadderLimits) bool {
+	return limits.MaxCameras > 0 &&
+		limits.MinScalePPM > 0 &&
+		limits.MaxScalePPM >= limits.MinScalePPM &&
+		limits.MaxTiers > 0 &&
+		limits.MaxComparePerProposal > 0
 }
 
 // ApplyLimits replaces the bounds of the ladder.
 func (l *ResolutionLadder) ApplyLimits(limits LadderLimits) error {
-	return errNotImplemented
+	if !validLadderLimits(limits) {
+		return ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limits = limits
+	return nil
+}
+
+func scaleDimensions(nativeWidth, nativeHeight, scalePPM int) (int, int) {
+	return nativeWidth * scalePPM / nativeScalePPM,
+		nativeHeight * scalePPM / nativeScalePPM
+}
+
+func sortedCameraIDs(cameras map[string]*cameraEntry) []string {
+	ids := make([]string, 0, len(cameras))
+	for id := range cameras {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func containsScale(tiers []int, scalePPM int) bool {
+	index := sort.SearchInts(tiers, scalePPM)
+	return index < len(tiers) && tiers[index] == scalePPM
 }
 
 // OpenCamera opens one camera at its native dimensions.
 func (l *ResolutionLadder) OpenCamera(id string, width, height int) (CameraView, error) {
-	return CameraView{}, errNotImplemented
+	if id == "" || width <= 0 || height <= 0 {
+		return CameraView{}, ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if _, exists := l.cameras[id]; exists {
+		return CameraView{}, ErrCameraExists
+	}
+	if l.limits.MaxCameras > 0 && len(l.cameras) >= l.limits.MaxCameras {
+		return CameraView{}, ErrCameraCap
+	}
+
+	view := CameraView{
+		CameraID:     id,
+		Generation:   1,
+		NativeWidth:  width,
+		NativeHeight: height,
+		ScalePPM:     nativeScalePPM,
+		Width:        width,
+		Height:       height,
+		Tiers:        0,
+		DwellFrames:  0,
+	}
+	camera := &cameraEntry{
+		view:         view,
+		budgetMicros: defaultBudgetMicros,
+		dwellFrames:  0,
+		ordered:      make([]int, 0),
+	}
+	l.cameras[id] = camera
+	l.stats.Cameras = len(l.cameras)
+	l.stats.Opens++
+	return view, nil
 }
 
 // CloseCamera drops one camera, its tiers and its pending proposal.
 func (l *ResolutionLadder) CloseCamera(id string) error {
-	return errNotImplemented
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if _, ok := l.cameras[id]; !ok {
+		return ErrCameraMissing
+	}
+	delete(l.cameras, id)
+	l.stats.Cameras = len(l.cameras)
+	l.stats.Closes++
+	return nil
 }
 
 // CameraInfo returns the public view of one camera.
 func (l *ResolutionLadder) CameraInfo(id string) (CameraView, bool) {
-	return CameraView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	camera, ok := l.cameras[id]
+	if !ok {
+		return CameraView{}, false
+	}
+	return camera.view, true
 }
 
 // ListCameras returns every camera in identifier order.
 func (l *ResolutionLadder) ListCameras() []CameraView {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	ids := sortedCameraIDs(l.cameras)
+	views := make([]CameraView, 0, len(ids))
+	for _, id := range ids {
+		views = append(views, l.cameras[id].view)
+	}
+	return views
 }
