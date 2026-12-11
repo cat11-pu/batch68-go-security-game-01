@@ -193,7 +193,7 @@ func TestConfigureBoundsAndReconfigure(t *testing.T) {
 }
 
 func TestOpenAccountTable(t *testing.T) {
-	ledger := newCloudSave(t)
+	ledger := impl.NewCloudSaveMerge(impl.Config{MaxAccounts: 3, MaxSlots: 3, MaxScan: 16})
 	openAccount(t, ledger, "u-1")
 	openAccount(t, ledger, "u-2")
 	openAccount(t, ledger, "u-3")
@@ -499,7 +499,7 @@ func TestAccountAndSlotQuotas(t *testing.T) {
 }
 
 func TestScanBudgetAndComparisonCount(t *testing.T) {
-	ledger := newCloudSave(t)
+	ledger := impl.NewCloudSaveMerge(impl.Config{MaxAccounts: 4, MaxSlots: 4, MaxScan: 16})
 	openAccount(t, ledger, "u-1")
 	putSlot(t, ledger, "u-1", "slot-1", 1)
 	putSlot(t, ledger, "u-1", "slot-2", 2)
