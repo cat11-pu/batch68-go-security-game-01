@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the decal projection board.
 var (
@@ -84,10 +81,16 @@ type BoardCounters struct {
 	Scans     int64 `json:"scans"`
 }
 
-// surfaceRow keeps the live decals of one mounted surface.
+type decalRecord struct {
+	view DecalView
+}
+
+// surfaceRow keeps the live decals of one mounted surface. slots is the slot
+// lease ledger; every non-nil entry is the same record stored in decals.
 type surfaceRow struct {
 	view   SurfaceView
-	decals map[string]*DecalView
+	decals map[string]*decalRecord
+	slots  []*decalRecord
 }
 
 // DecalBoard queues decals on mounted surfaces, leases one slot per decal and
@@ -109,77 +112,397 @@ func NewDecalBoard(limits BoardLimits) *DecalBoard {
 	}
 }
 
+func validBoardLimits(limits BoardLimits) bool {
+	return limits.MaxSurfaces > 0 &&
+		limits.MaxSlots > 0 &&
+		limits.MaxCells > 0 &&
+		limits.MaxPending > 0 &&
+		limits.MaxScanPerQueue > 0
+}
+
+func addTTL(tick uint64, ttl int) uint64 {
+	expires := tick + uint64(ttl)
+	if expires < tick {
+		return ^uint64(0)
+	}
+	return expires
+}
+
+func (b *DecalBoard) rejectLocked(err error) error {
+	b.counters.Rejected++
+	return err
+}
+
+func (b *DecalBoard) cellsUsedLocked() int {
+	return b.counters.CellsUsed
+}
+
+func (b *DecalBoard) removeDecalLocked(row *surfaceRow, name string) *decalRecord {
+	record := row.decals[name]
+	if record == nil {
+		return nil
+	}
+	if record.view.Slot >= 0 &&
+		record.view.Slot < len(row.slots) &&
+		row.slots[record.view.Slot] == record {
+		row.slots[record.view.Slot] = nil
+	}
+	delete(row.decals, name)
+	row.view.Live--
+	row.view.Cells -= record.view.Cells
+	b.counters.Live--
+	b.counters.CellsUsed -= record.view.Cells
+	return record
+}
+
+func sortedSurfaceIDs(surfaces map[string]*surfaceRow) []string {
+	ids := make([]string, 0, len(surfaces))
+	for id := range surfaces {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func sortedDecalNames(row *surfaceRow) []string {
+	names := make([]string, 0, len(row.decals))
+	for name := range row.decals {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 // Limits returns the bounds the board was built with.
 func (b *DecalBoard) Limits() BoardLimits {
-	return BoardLimits{}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.limits
 }
 
 // Rebind replaces the board bounds without discarding live decals.
 func (b *DecalBoard) Rebind(limits BoardLimits) error {
-	return errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if !validBoardLimits(limits) {
+		return b.rejectLocked(ErrInvalidLimits)
+	}
+	if len(b.surfaces) > limits.MaxSurfaces {
+		return b.rejectLocked(ErrSurfaceCap)
+	}
+	for _, row := range b.surfaces {
+		if row.view.Slots > limits.MaxSlots {
+			return b.rejectLocked(ErrSlotRange)
+		}
+		if len(row.decals) > limits.MaxPending {
+			return b.rejectLocked(ErrQueueFull)
+		}
+	}
+	if used := b.cellsUsedLocked(); used > limits.MaxCells {
+		return b.rejectLocked(ErrCellBudget)
+	}
+
+	b.limits = limits
+	return nil
 }
 
 // MountSurface registers one surface with a fixed number of slots.
 func (b *DecalBoard) MountSurface(id string, slots int) (SurfaceView, error) {
-	return SurfaceView{}, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if id == "" {
+		return SurfaceView{}, b.rejectLocked(ErrInvalidArgument)
+	}
+	if slots <= 0 || slots > b.limits.MaxSlots {
+		return SurfaceView{}, b.rejectLocked(ErrSlotRange)
+	}
+	if _, exists := b.surfaces[id]; exists {
+		return SurfaceView{}, b.rejectLocked(ErrSurfaceExists)
+	}
+	if len(b.surfaces) >= b.limits.MaxSurfaces {
+		return SurfaceView{}, b.rejectLocked(ErrSurfaceCap)
+	}
+
+	row := &surfaceRow{
+		view: SurfaceView{
+			ID:    id,
+			Slots: slots,
+		},
+		decals: make(map[string]*decalRecord),
+		slots:  make([]*decalRecord, slots),
+	}
+	b.surfaces[id] = row
+	b.counters.Mounts++
+	return row.view, nil
 }
 
 // UnmountSurface drops a surface together with every decal queued on it.
 func (b *DecalBoard) UnmountSurface(id string) (int, error) {
-	return 0, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[id]
+	if !exists {
+		return 0, b.rejectLocked(ErrSurfaceMissing)
+	}
+	removed := len(row.decals)
+	b.counters.Live -= removed
+	b.counters.CellsUsed -= row.view.Cells
+	delete(b.surfaces, id)
+	b.counters.Unmounts++
+	return removed, nil
 }
 
 // QueueDecal queues one decal on a surface and reserves its cell credit.
-func (b *DecalBoard) QueueDecal(surface, decal string, cells, ttl int) (DecalView, error) {
-	return DecalView{}, errNotImplemented
+func (b *DecalBoard) QueueDecal(surfaceID, decalID string, cells, ttl int) (DecalView, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[surfaceID]
+	if !exists {
+		return DecalView{}, b.rejectLocked(ErrSurfaceMissing)
+	}
+	if decalID == "" {
+		return DecalView{}, b.rejectLocked(ErrInvalidArgument)
+	}
+	if cells <= 0 {
+		return DecalView{}, b.rejectLocked(ErrCellCount)
+	}
+	if ttl < 0 {
+		return DecalView{}, b.rejectLocked(ErrInvalidArgument)
+	}
+
+	if _, exists := row.decals[decalID]; exists {
+		b.counters.Scans++
+		return DecalView{}, b.rejectLocked(ErrDecalExists)
+	}
+	b.counters.Scans++
+
+	if len(row.decals) >= b.limits.MaxPending {
+		return DecalView{}, b.rejectLocked(ErrQueueFull)
+	}
+	if used := b.cellsUsedLocked(); used+cells > b.limits.MaxCells {
+		return DecalView{}, b.rejectLocked(ErrCellBudget)
+	}
+
+	view := DecalView{
+		Surface:    surfaceID,
+		Decal:      decalID,
+		Cells:      cells,
+		Slot:       -1,
+		State:      DecalQueued,
+		QueuedTick: b.tick,
+		Expires:    addTTL(b.tick, ttl),
+	}
+	row.decals[decalID] = &decalRecord{view: view}
+	row.view.Live++
+	row.view.Cells += cells
+	b.counters.Live++
+	b.counters.CellsUsed += cells
+	b.counters.Queues++
+	return view, nil
 }
 
 // BindSlot leases one slot of the surface to a queued decal.
-func (b *DecalBoard) BindSlot(surface, decal string, slot int) (DecalView, error) {
-	return DecalView{}, errNotImplemented
+func (b *DecalBoard) BindSlot(surfaceID, decalID string, slot int) (DecalView, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[surfaceID]
+	if !exists {
+		return DecalView{}, b.rejectLocked(ErrSurfaceMissing)
+	}
+	record := row.decals[decalID]
+	if record == nil {
+		return DecalView{}, b.rejectLocked(ErrDecalMissing)
+	}
+	if record.view.State != DecalQueued {
+		return DecalView{}, b.rejectLocked(ErrDecalBound)
+	}
+	if slot < 0 || slot >= row.view.Slots {
+		return DecalView{}, b.rejectLocked(ErrSlotRange)
+	}
+	if row.slots[slot] != nil {
+		return DecalView{}, b.rejectLocked(ErrSlotLeased)
+	}
+
+	record.view.Slot = slot
+	record.view.State = DecalBound
+	row.slots[slot] = record
+	b.counters.Binds++
+	return record.view, nil
 }
 
 // MoveDecal moves one bound or projected decal to another free slot.
-func (b *DecalBoard) MoveDecal(surface, decal string, slot int) (DecalView, error) {
-	return DecalView{}, errNotImplemented
+func (b *DecalBoard) MoveDecal(surfaceID, decalID string, slot int) (DecalView, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[surfaceID]
+	if !exists {
+		return DecalView{}, b.rejectLocked(ErrSurfaceMissing)
+	}
+	record := row.decals[decalID]
+	if record == nil {
+		return DecalView{}, b.rejectLocked(ErrDecalMissing)
+	}
+	if record.view.State == DecalQueued || record.view.Slot < 0 {
+		return DecalView{}, b.rejectLocked(ErrDecalUnbound)
+	}
+	if slot < 0 || slot >= row.view.Slots {
+		return DecalView{}, b.rejectLocked(ErrSlotRange)
+	}
+	if occupant := row.slots[slot]; occupant != nil && occupant != record {
+		return DecalView{}, b.rejectLocked(ErrSlotLeased)
+	}
+
+	if record.view.Slot != slot {
+		row.slots[record.view.Slot] = nil
+		row.slots[slot] = record
+		record.view.Slot = slot
+	}
+	b.counters.Moves++
+	return record.view, nil
 }
 
-// Project commits every bound decal of a surface in one step.
-func (b *DecalBoard) Project(surface string) (int, error) {
-	return 0, errNotImplemented
+// Project commits every currently bound decal of a surface in one step.
+func (b *DecalBoard) Project(surfaceID string) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[surfaceID]
+	if !exists {
+		return 0, b.rejectLocked(ErrSurfaceMissing)
+	}
+
+	for _, record := range row.decals {
+		if record.view.State == DecalQueued {
+			return 0, b.rejectLocked(ErrDecalUnbound)
+		}
+	}
+
+	committed := 0
+	for _, record := range row.decals {
+		if record.view.State == DecalBound {
+			record.view.State = DecalProjected
+			committed++
+		}
+	}
+	b.counters.Projects += int64(committed)
+	return committed, nil
 }
 
 // Fade removes one projected decal and releases its slot and cells.
-func (b *DecalBoard) Fade(surface, decal string) (DecalView, error) {
-	return DecalView{}, errNotImplemented
+func (b *DecalBoard) Fade(surfaceID, decalID string) (DecalView, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[surfaceID]
+	if !exists {
+		return DecalView{}, b.rejectLocked(ErrSurfaceMissing)
+	}
+	record := row.decals[decalID]
+	if record == nil {
+		return DecalView{}, b.rejectLocked(ErrDecalMissing)
+	}
+	if record.view.State != DecalProjected {
+		return DecalView{}, b.rejectLocked(ErrDecalNotProjected)
+	}
+
+	result := record.view
+	result.State = DecalFaded
+	b.removeDecalLocked(row, decalID)
+	b.counters.Fades++
+	return result, nil
 }
 
 // AdvanceTick moves the board clock and expires decals whose lifetime ended.
 func (b *DecalBoard) AdvanceTick(tick uint64) (int, error) {
-	return 0, errNotImplemented
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if tick < b.tick {
+		b.counters.Stale++
+		return 0, b.rejectLocked(ErrTickWentBack)
+	}
+	b.tick = tick
+
+	expired := 0
+	for _, row := range b.surfaces {
+		for name, record := range row.decals {
+			if record.view.Expires <= tick {
+				b.removeDecalLocked(row, name)
+				expired++
+			}
+		}
+	}
+	b.counters.Expires += int64(expired)
+	return expired, nil
 }
 
 // SurfaceInfo reports one mounted surface.
 func (b *DecalBoard) SurfaceInfo(id string) (SurfaceView, bool) {
-	return SurfaceView{}, false
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[id]
+	if !exists {
+		return SurfaceView{}, false
+	}
+	return row.view, true
 }
 
 // DecalInfo reports one decal of one surface.
-func (b *DecalBoard) DecalInfo(surface, decal string) (DecalView, bool) {
-	return DecalView{}, false
+func (b *DecalBoard) DecalInfo(surfaceID, decalID string) (DecalView, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[surfaceID]
+	if !exists {
+		return DecalView{}, false
+	}
+	record, exists := row.decals[decalID]
+	if !exists {
+		return DecalView{}, false
+	}
+	return record.view, true
 }
 
 // ListSurface reports every live decal of one surface by decal name.
-func (b *DecalBoard) ListSurface(surface string) []DecalView {
-	return nil
+func (b *DecalBoard) ListSurface(surfaceID string) []DecalView {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	row, exists := b.surfaces[surfaceID]
+	if !exists {
+		return []DecalView{}
+	}
+	names := sortedDecalNames(row)
+	views := make([]DecalView, 0, len(names))
+	for _, name := range names {
+		views = append(views, row.decals[name].view)
+	}
+	return views
 }
 
 // ListSurfaces reports every mounted surface by identifier.
 func (b *DecalBoard) ListSurfaces() []SurfaceView {
-	return nil
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	ids := sortedSurfaceIDs(b.surfaces)
+	views := make([]SurfaceView, 0, len(ids))
+	for _, id := range ids {
+		views = append(views, b.surfaces[id].view)
+	}
+	return views
 }
 
 // Counters reports the counters of the board.
 func (b *DecalBoard) Counters() BoardCounters {
-	return BoardCounters{}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.counters
 }
