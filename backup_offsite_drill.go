@@ -2,11 +2,19 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
+const invalidHandle uint32 = 0xffffffff
+
+const (
+	outcomePass byte = iota
+	outcomeFail
+)
+
+// errNotImplemented is retained by the original scaffold. The ledger below
+// implements every exported operation.
 var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the backup offsite drill ledger.
@@ -32,25 +40,22 @@ var (
 // Config bounds one backup offsite drill ledger. MaxLag is the largest
 // replication lag a single offsite copy may report.
 type Config struct {
-	MaxBackups     int    // backups the local table may hold
-	MaxCheckpoints int    // recoverable points the ledger may hold
-	MaxDrills      int    // drill records the ledger may hold
-	MaxLag         uint64 // largest replication lag one copy may report
-	MaxScan        int    // entries one operation may inspect
+	MaxBackups     int
+	MaxCheckpoints int
+	MaxDrills      int
+	MaxLag         uint64
+	MaxScan        int
 }
 
-// BackupView reports one local backup.
 type BackupView struct {
 	Backup         string
 	Bytes          int64
 	Replicated     bool
-	CopyGeneration uint64 // offsite replication generation, zero before the first copy
+	CopyGeneration uint64
 	Lag            uint64
 	Revision       uint64
 }
 
-// ReplicationReceipt is the outcome of one accepted offsite replication.
-// Pending is the number of backups still without an offsite copy afterwards.
 type ReplicationReceipt struct {
 	Backup         string
 	CopyGeneration uint64
@@ -60,7 +65,6 @@ type ReplicationReceipt struct {
 	Revision       uint64
 }
 
-// CheckpointView reports one recoverable point.
 type CheckpointView struct {
 	Checkpoint     string
 	Backup         string
@@ -70,7 +74,6 @@ type CheckpointView struct {
 	Revision       uint64
 }
 
-// RestoreReport is the outcome of one accepted recovery.
 type RestoreReport struct {
 	Checkpoint     string
 	Backup         string
@@ -80,7 +83,6 @@ type RestoreReport struct {
 	Revision       uint64
 }
 
-// DrillView reports one recorded restore drill.
 type DrillView struct {
 	Checkpoint string
 	Outcome    string
@@ -88,7 +90,6 @@ type DrillView struct {
 	Revision   uint64
 }
 
-// DrillReceipt is the outcome of one accepted drill record.
 type DrillReceipt struct {
 	Checkpoint string
 	Outcome    string
@@ -99,7 +100,6 @@ type DrillReceipt struct {
 	Revision   uint64
 }
 
-// OffsiteView reports one completed offsite copy.
 type OffsiteView struct {
 	Backup         string
 	CopyGeneration uint64
@@ -107,7 +107,6 @@ type OffsiteView struct {
 	Checksum       string
 }
 
-// LagSummary reports the replication lag of the offsite copies.
 type LagSummary struct {
 	Copies   int
 	MaxLag   uint64
@@ -115,7 +114,6 @@ type LagSummary struct {
 	Pending  int
 }
 
-// CoverageSummary reports how many recoverable points carry a drill record.
 type CoverageSummary struct {
 	Points  int
 	Drills  int
@@ -123,7 +121,6 @@ type CoverageSummary struct {
 	Missing int
 }
 
-// RetireReport describes one accepted backup retirement.
 type RetireReport struct {
 	Backup      string
 	Checkpoints int
@@ -133,7 +130,6 @@ type RetireReport struct {
 	Revision    uint64
 }
 
-// Summary reports the shape of the ledger.
 type Summary struct {
 	Backups     int
 	Offsite     int
@@ -143,7 +139,6 @@ type Summary struct {
 	Revision    uint64
 }
 
-// Stats counts the activity of one ledger.
 type Stats struct {
 	Creates      int64
 	Replications int64
@@ -159,47 +154,62 @@ type Stats struct {
 	Revision     uint64
 }
 
-// backupRow is one local backup and its newest offsite copy.
-type backupRow struct {
-	backup         string
-	bytes          int64
-	copyGeneration uint64
-	lag            uint64
-	checksum       string
-	revision       uint64
+// backupRecord is the compact local-backup row. Handles are slice indices and
+// remain stable until an explicit retirement compaction.
+type backupRecord struct {
+	id              string
+	bytes           int64
+	copyGeneration  uint64
+	lag             uint64
+	checksum        string
+	revision        uint64
+	firstCheckpoint uint32
+	lastCheckpoint  uint32
+	liveCheckpoints int32
+	coveredLive     int32
 }
 
-// checkpointRow is one recoverable point bound to one offsite generation.
-type checkpointRow struct {
-	checkpoint     string
-	backup         string
+// checkpointRecord is one recoverable point bound to one offsite generation.
+// Superseded rows remain indexed as history until their backup is retired, but
+// isLiveCheckpoint excludes them from the recoverable-point surface.
+type checkpointRecord struct {
+	id             string
+	backup         uint32
 	copyGeneration uint64
 	revision       uint64
+	firstDrill     uint32
+	lastDrill      uint32
+	drillCount     uint32
+	nextBackup     uint32
 }
 
-// drillRow is one restore drill record. Records stay in the ledger after the
-// backup that produced them is retired.
-type drillRow struct {
-	checkpoint string
-	outcome    string
-	lag        uint64
+// drillRecord is one append-only recording-order drill entry.
+type drillRecord struct {
+	checkpoint uint32
 	revision   uint64
+	lag        uint64
+	next       uint32
+	outcome    byte
 }
 
-// BackupOffsiteDrill arbitrates the backup table and the drill ledger. The
-// backup table keeps one offsite copy generation, its lag and its checksum per
-// backup; the drill ledger keeps every recoverable point and every recorded
-// drill. Both subsystems share one backup quota, one recoverable point quota,
-// one drill quota and one revision counter.
 type BackupOffsiteDrill struct {
 	cfg Config
 
-	mu          sync.Mutex
-	revision    uint64
-	backups     map[string]*backupRow
-	checkpoints map[string]*checkpointRow
-	drills      []*drillRow
-	stats       Stats
+	mu       sync.Mutex
+	revision uint64
+
+	backupIndex     *stringIndex
+	checkpointIndex *stringIndex
+	backups         []backupRecord
+	checkpoints     []checkpointRecord
+	drills          []drillRecord
+
+	stats          Stats
+	pendingBackups int
+	offsiteCopies  int
+	livePoints     int
+	coveredPoints  int
+	drillRecords   int
 
 	lastReplication ReplicationReceipt
 	lastCheckpoint  CheckpointView
@@ -207,207 +217,739 @@ type BackupOffsiteDrill struct {
 	lastDrill       DrillReceipt
 }
 
-// NewBackupOffsiteDrill builds a usable, empty ledger with the given bounds.
 func NewBackupOffsiteDrill(cfg Config) *BackupOffsiteDrill {
-	return &BackupOffsiteDrill{
+	s := &BackupOffsiteDrill{
 		cfg:         cfg,
-		backups:     make(map[string]*backupRow),
-		checkpoints: make(map[string]*checkpointRow),
+		backups:     make([]backupRecord, 0, max(16, cfg.MaxBackups)),
+		checkpoints: make([]checkpointRecord, 0, max(16, cfg.MaxCheckpoints)),
+		drills:      make([]drillRecord, 0, 16),
+	}
+	s.backupIndex = newStringIndexWithHint(cfg.MaxBackups)
+	s.backupIndex.keyOf = func(handle uint32) string { return s.backups[handle].id }
+	s.checkpointIndex = newStringIndexWithHint(cfg.MaxCheckpoints)
+	s.checkpointIndex.keyOf = func(handle uint32) string { return s.checkpoints[handle].id }
+	return s
+}
+
+func validConfig(cfg Config) bool {
+	return cfg.MaxBackups > 0 &&
+		cfg.MaxCheckpoints > 0 &&
+		cfg.MaxDrills > 0 &&
+		cfg.MaxLag > 0 &&
+		cfg.MaxScan > 0
+}
+
+func outcomeByte(outcome string) byte {
+	if outcome == "fail" {
+		return outcomeFail
+	}
+	return outcomePass
+}
+
+func outcomeString(outcome byte) string {
+	if outcome == outcomeFail {
+		return "fail"
+	}
+	return "pass"
+}
+
+func (s *BackupOffsiteDrill) backupView(h uint32) BackupView {
+	row := &s.backups[h]
+	return BackupView{
+		Backup:         row.id,
+		Bytes:          row.bytes,
+		Replicated:     row.copyGeneration != 0,
+		CopyGeneration: row.copyGeneration,
+		Lag:            row.lag,
+		Revision:       row.revision,
 	}
 }
 
-// Config returns the bounds the ledger was built with.
-func (s *BackupOffsiteDrill) Config() Config {
-	return s.cfg
+func (s *BackupOffsiteDrill) isLiveCheckpoint(h uint32) bool {
+	if h == invalidHandle || int(h) >= len(s.checkpoints) {
+		return false
+	}
+	cp := &s.checkpoints[h]
+	if cp.backup == invalidHandle || int(cp.backup) >= len(s.backups) {
+		return false
+	}
+	owner := &s.backups[cp.backup]
+	return cp.copyGeneration != 0 && owner.copyGeneration == cp.copyGeneration
 }
 
-// Configure replaces the bounds used by later operations. Every bound must be
-// positive and must not fall below the backups, recoverable points or drill
-// records already held. Existing copies keep their lag and checksum.
+func sortedStrings(values []string) []string {
+	sort.Strings(values)
+	return values
+}
+
+func (s *BackupOffsiteDrill) checkpointView(h uint32) CheckpointView {
+	cp := &s.checkpoints[h]
+	owner := &s.backups[cp.backup]
+	return CheckpointView{
+		Checkpoint:     cp.id,
+		Backup:         owner.id,
+		CopyGeneration: cp.copyGeneration,
+		Offsite:        true,
+		Drills:         int(cp.drillCount),
+		Revision:       cp.revision,
+	}
+}
+
+func (s *BackupOffsiteDrill) drillViews(h uint32) []DrillView {
+	cp := &s.checkpoints[h]
+	views := make([]DrillView, 0, cp.drillCount)
+	for index := cp.firstDrill; index != invalidHandle; index = s.drills[index].next {
+		record := &s.drills[index]
+		views = append(views, DrillView{
+			Checkpoint: cp.id,
+			Outcome:    outcomeString(record.outcome),
+			Lag:        record.lag,
+			Revision:   record.revision,
+		})
+	}
+	return views
+}
+
+func (s *BackupOffsiteDrill) rejectLocked() {
+	s.stats.Rejected++
+}
+
+func (s *BackupOffsiteDrill) Config() Config { return s.cfg }
+
 func (s *BackupOffsiteDrill) Configure(cfg Config) error {
-	return errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !validConfig(cfg) ||
+		cfg.MaxBackups < s.backupIndex.Len() ||
+		cfg.MaxCheckpoints < s.checkpointIndex.Len() ||
+		cfg.MaxDrills < s.drillRecords {
+		s.rejectLocked()
+		return ErrConfig
+	}
+	s.cfg = cfg
+	return nil
 }
 
-// Generation reports the current revision.
 func (s *BackupOffsiteDrill) Generation() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return 0
+	return s.revision
 }
 
-// CreateBackup registers one local backup. The identifier must be non-empty and
-// unique, the size must be positive, and the backup starts without an offsite
-// copy. A retired identifier may be created again.
 func (s *BackupOffsiteDrill) CreateBackup(backup string, bytes int64) (BackupView, error) {
-	return BackupView{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if backup == "" || bytes <= 0 {
+		s.rejectLocked()
+		return BackupView{}, ErrArgument
+	}
+	if _, exists := s.backupIndex.Lookup(backup); exists {
+		s.rejectLocked()
+		return BackupView{}, ErrDuplicateBackup
+	}
+	if s.backupIndex.Len() >= s.cfg.MaxBackups {
+		s.rejectLocked()
+		return BackupView{}, ErrBackupLimit
+	}
+
+	s.revision++
+	handle := uint32(len(s.backups))
+	s.backups = append(s.backups, backupRecord{
+		id:              backup,
+		bytes:           bytes,
+		revision:        s.revision,
+		firstCheckpoint: invalidHandle,
+		lastCheckpoint:  invalidHandle,
+	})
+	s.backupIndex.Put(backup, handle)
+	s.pendingBackups++
+
+	s.stats.Creates++
+	s.stats.Backups = s.backupIndex.Len()
+	s.stats.Points = s.livePoints
+	s.stats.Scanned = 1
+	s.stats.Revision = s.revision
+	return s.backupView(handle), nil
 }
 
-// Backup reports one local backup.
 func (s *BackupOffsiteDrill) Backup(backup string) (BackupView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return BackupView{}, false
+
+	handle, ok := s.backupIndex.Lookup(backup)
+	if !ok {
+		return BackupView{}, false
+	}
+	return s.backupView(handle), true
 }
 
-// Backups lists the local backups in ascending identifier order.
 func (s *BackupOffsiteDrill) Backups() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+	ids := make([]string, 0, s.backupIndex.Len())
+	for _, row := range s.backups {
+		ids = append(ids, row.id)
+	}
+	return sortedStrings(ids)
 }
 
-// Replicate copies one backup to the offsite site. The lag must be positive and
-// within the configured bound and the checksum must be non-empty. Every
-// accepted replication advances the copy generation of the backup, so
-// recoverable points minted against an earlier generation stop being valid.
 func (s *BackupOffsiteDrill) Replicate(backup string, lag uint64, checksum string) (ReplicationReceipt, error) {
-	return ReplicationReceipt{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if backup == "" {
+		s.rejectLocked()
+		return ReplicationReceipt{}, ErrArgument
+	}
+	handle, exists := s.backupIndex.Lookup(backup)
+	if !exists {
+		s.rejectLocked()
+		return ReplicationReceipt{}, ErrUnknownBackup
+	}
+	if lag == 0 {
+		s.rejectLocked()
+		return ReplicationReceipt{}, ErrArgument
+	}
+	if lag > s.cfg.MaxLag {
+		s.rejectLocked()
+		return ReplicationReceipt{}, ErrLagLimit
+	}
+	if checksum == "" {
+		s.rejectLocked()
+		return ReplicationReceipt{}, ErrArgument
+	}
+
+	row := &s.backups[handle]
+	s.revision++
+	revision := s.revision
+	if row.copyGeneration == 0 {
+		s.pendingBackups--
+		s.offsiteCopies++
+	}
+	row.copyGeneration++
+	row.lag = lag
+	row.checksum = checksum
+	row.revision = revision
+
+	s.livePoints -= int(row.liveCheckpoints)
+	s.coveredPoints -= int(row.coveredLive)
+	row.liveCheckpoints = 0
+	row.coveredLive = 0
+
+	s.stats.Replications++
+	s.stats.Backups = s.backupIndex.Len()
+	s.stats.Points = s.livePoints
+	s.stats.Scanned = 1
+	s.stats.Revision = revision
+
+	receipt := ReplicationReceipt{
+		Backup:         backup,
+		CopyGeneration: row.copyGeneration,
+		Lag:            lag,
+		Pending:        s.pendingBackups,
+		Scanned:        1,
+		Revision:       revision,
+	}
+	s.lastReplication = receipt
+	return receipt, nil
 }
 
-// PendingReplications lists, in ascending order, the backups without a
-// completed offsite copy.
 func (s *BackupOffsiteDrill) PendingReplications() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+
+	ids := make([]string, 0, s.pendingBackups)
+	for _, row := range s.backups {
+		if row.copyGeneration == 0 {
+			ids = append(ids, row.id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
-// Checkpoint mints one recoverable point for a backup. The backup must hold a
-// completed offsite copy at the current generation, the point identifier must
-// be non-empty and must not be held by a live point, and the point quota must
-// not be exhausted.
 func (s *BackupOffsiteDrill) Checkpoint(backup, checkpoint string) (CheckpointView, error) {
-	return CheckpointView{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if backup == "" || checkpoint == "" {
+		s.rejectLocked()
+		return CheckpointView{}, ErrArgument
+	}
+	backupHandle, exists := s.backupIndex.Lookup(backup)
+	if !exists {
+		s.rejectLocked()
+		return CheckpointView{}, ErrUnknownBackup
+	}
+	owner := &s.backups[backupHandle]
+	if owner.copyGeneration == 0 {
+		s.rejectLocked()
+		return CheckpointView{}, ErrNotReplicated
+	}
+	if _, exists := s.checkpointIndex.Lookup(checkpoint); exists {
+		s.rejectLocked()
+		return CheckpointView{}, ErrDuplicatePoint
+	}
+	if s.checkpointIndex.Len() >= s.cfg.MaxCheckpoints {
+		s.rejectLocked()
+		return CheckpointView{}, ErrCheckpointLimit
+	}
+
+	s.revision++
+	revision := s.revision
+	cpHandle := uint32(len(s.checkpoints))
+	s.checkpoints = append(s.checkpoints, checkpointRecord{
+		id:             checkpoint,
+		backup:         backupHandle,
+		copyGeneration: owner.copyGeneration,
+		revision:       revision,
+		firstDrill:     invalidHandle,
+		lastDrill:      invalidHandle,
+		nextBackup:     invalidHandle,
+	})
+	s.checkpointIndex.Put(checkpoint, cpHandle)
+
+	if owner.lastCheckpoint == invalidHandle {
+		owner.firstCheckpoint = cpHandle
+		owner.lastCheckpoint = cpHandle
+	} else {
+		s.checkpoints[owner.lastCheckpoint].nextBackup = cpHandle
+		owner.lastCheckpoint = cpHandle
+	}
+
+	s.livePoints++
+	owner.liveCheckpoints++
+
+	s.stats.Checkpoints++
+	s.stats.Backups = s.backupIndex.Len()
+	s.stats.Points = s.livePoints
+	s.stats.Scanned = 2
+	s.stats.Revision = revision
+
+	view := s.checkpointView(cpHandle)
+	s.lastCheckpoint = view
+	return view, nil
 }
 
-// Checkpoints lists, in ascending identifier order, the recoverable points that
-// are still bound to the current offsite generation of their backup.
 func (s *BackupOffsiteDrill) Checkpoints() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+
+	ids := make([]string, 0, s.livePoints)
+	for handle := range s.checkpoints {
+		if s.isLiveCheckpoint(uint32(handle)) {
+			ids = append(ids, s.checkpoints[handle].id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
-// CheckpointAt reports one live recoverable point.
 func (s *BackupOffsiteDrill) CheckpointAt(checkpoint string) (CheckpointView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return CheckpointView{}, false
+
+	handle, ok := s.checkpointIndex.Lookup(checkpoint)
+	if !ok || !s.isLiveCheckpoint(handle) {
+		return CheckpointView{}, false
+	}
+	return s.checkpointView(handle), true
 }
 
-// Recover restores one backup from a live recoverable point. Recovery requires
-// a completed offsite copy at the generation the point was minted against and
-// does not change the ledger revision.
 func (s *BackupOffsiteDrill) Recover(checkpoint string) (RestoreReport, error) {
-	return RestoreReport{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if checkpoint == "" {
+		s.rejectLocked()
+		return RestoreReport{}, ErrArgument
+	}
+	cpHandle, ok := s.checkpointIndex.Lookup(checkpoint)
+	if !ok {
+		s.rejectLocked()
+		return RestoreReport{}, ErrUnknownCheckpoint
+	}
+	if !s.isLiveCheckpoint(cpHandle) {
+		s.rejectLocked()
+		return RestoreReport{}, ErrPointStale
+	}
+	cp := &s.checkpoints[cpHandle]
+	owner := &s.backups[cp.backup]
+
+	report := RestoreReport{
+		Checkpoint:     checkpoint,
+		Backup:         owner.id,
+		CopyGeneration: cp.copyGeneration,
+		Bytes:          owner.bytes,
+		Scanned:        2,
+		Revision:       s.revision,
+	}
+	s.stats.Recovers++
+	s.stats.Scanned = 2
+	s.stats.Revision = s.revision
+	s.lastRecover = report
+	return report, nil
 }
 
-// Drill records one restore drill outcome for a live recoverable point. The
-// outcome must be pass or fail. A point may carry several drill records.
 func (s *BackupOffsiteDrill) Drill(checkpoint, outcome string) (DrillReceipt, error) {
-	return DrillReceipt{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if checkpoint == "" {
+		s.rejectLocked()
+		return DrillReceipt{}, ErrArgument
+	}
+	if outcome != "pass" && outcome != "fail" {
+		if outcome != "" {
+			s.rejectLocked()
+		}
+		return DrillReceipt{}, ErrOutcome
+	}
+	cpHandle, ok := s.checkpointIndex.Lookup(checkpoint)
+	if !ok {
+		s.rejectLocked()
+		return DrillReceipt{}, ErrUnknownCheckpoint
+	}
+	if !s.isLiveCheckpoint(cpHandle) {
+		s.rejectLocked()
+		return DrillReceipt{}, ErrPointStale
+	}
+	if s.drillRecords >= s.cfg.MaxDrills {
+		s.rejectLocked()
+		return DrillReceipt{}, ErrDrillLimit
+	}
+
+	cp := &s.checkpoints[cpHandle]
+	owner := &s.backups[cp.backup]
+	s.revision++
+	revision := s.revision
+	drillHandle := uint32(len(s.drills))
+	s.drills = append(s.drills, drillRecord{
+		checkpoint: cpHandle,
+		revision:   revision,
+		lag:        owner.lag,
+		next:       invalidHandle,
+		outcome:    outcomeByte(outcome),
+	})
+	if cp.firstDrill == invalidHandle {
+		cp.firstDrill = drillHandle
+		cp.lastDrill = drillHandle
+	} else {
+		s.drills[cp.lastDrill].next = drillHandle
+		cp.lastDrill = drillHandle
+	}
+	cp.drillCount++
+	s.drillRecords++
+	if cp.drillCount == 1 {
+		s.coveredPoints++
+		owner.coveredLive++
+	}
+
+	s.stats.Drills++
+	s.stats.Points = s.livePoints
+	s.stats.Scanned = 2
+	s.stats.Revision = revision
+
+	receipt := DrillReceipt{
+		Checkpoint: checkpoint,
+		Outcome:    outcome,
+		Drills:     int(cp.drillCount),
+		Covered:    s.coveredPoints,
+		Points:     s.livePoints,
+		Scanned:    2,
+		Revision:   revision,
+	}
+	s.lastDrill = receipt
+	return receipt, nil
 }
 
-// Drills lists every recorded drill in recording order.
 func (s *BackupOffsiteDrill) Drills() []DrillView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+
+	views := make([]DrillView, 0, len(s.drills))
+	for _, record := range s.drills {
+		if record.checkpoint == invalidHandle || int(record.checkpoint) >= len(s.checkpoints) {
+			continue
+		}
+		cp := &s.checkpoints[record.checkpoint]
+		views = append(views, DrillView{
+			Checkpoint: cp.id,
+			Outcome:    outcomeString(record.outcome),
+			Lag:        record.lag,
+			Revision:   record.revision,
+		})
+	}
+	return views
 }
 
-// DrillsFor lists the drill records of one live recoverable point in recording
-// order.
 func (s *BackupOffsiteDrill) DrillsFor(checkpoint string) []DrillView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+
+	handle, ok := s.checkpointIndex.Lookup(checkpoint)
+	if !ok || !s.isLiveCheckpoint(handle) {
+		return nil
+	}
+	return s.drillViews(handle)
 }
 
-// OffsiteCopies lists the completed offsite copies in ascending backup
-// identifier order.
 func (s *BackupOffsiteDrill) OffsiteCopies() []OffsiteView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return nil
+
+	ids := make([]string, 0, s.backupIndex.Len())
+	for _, row := range s.backups {
+		ids = append(ids, row.id)
+	}
+	sortedStrings(ids)
+	copies := make([]OffsiteView, 0, s.offsiteCopies)
+	for _, id := range ids {
+		handle, _ := s.backupIndex.Lookup(id)
+		row := &s.backups[handle]
+		if row.copyGeneration == 0 {
+			continue
+		}
+		copies = append(copies, OffsiteView{
+			Backup:         row.id,
+			CopyGeneration: row.copyGeneration,
+			Lag:            row.lag,
+			Checksum:       row.checksum,
+		})
+	}
+	return copies
 }
 
-// Lag reports the replication lag of the completed offsite copies.
 func (s *BackupOffsiteDrill) Lag() LagSummary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return LagSummary{}
+
+	summary := LagSummary{Pending: s.pendingBackups}
+	for _, row := range s.backups {
+		if row.copyGeneration == 0 {
+			continue
+		}
+		summary.Copies++
+		summary.TotalLag += row.lag
+		if row.lag > summary.MaxLag {
+			summary.MaxLag = row.lag
+		}
+	}
+	return summary
 }
 
-// Coverage reports how many live recoverable points carry at least one drill
-// record.
 func (s *BackupOffsiteDrill) Coverage() CoverageSummary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return CoverageSummary{}
+
+	return CoverageSummary{
+		Points:  s.livePoints,
+		Drills:  s.drillRecords,
+		Covered: s.coveredPoints,
+		Missing: s.livePoints - s.coveredPoints,
+	}
 }
 
-// Retire removes one backup together with its recoverable points, its drill
-// records and the quota it held. The identifier may be created again afterwards
-// without inheriting any earlier record.
 func (s *BackupOffsiteDrill) Retire(backup string) (RetireReport, error) {
-	return RetireReport{}, errNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if backup == "" {
+		s.rejectLocked()
+		return RetireReport{}, ErrArgument
+	}
+	backupHandle, exists := s.backupIndex.Lookup(backup)
+	if !exists {
+		s.rejectLocked()
+		return RetireReport{}, ErrUnknownBackup
+	}
+	row := &s.backups[backupHandle]
+
+	retiredCheckpoints := make([]uint32, 0)
+	removedDrills := 0
+	for cpHandle := row.firstCheckpoint; cpHandle != invalidHandle; cpHandle = s.checkpoints[cpHandle].nextBackup {
+		if int(cpHandle) >= len(s.checkpoints) || s.checkpoints[cpHandle].backup != backupHandle {
+			s.rejectLocked()
+			return RetireReport{}, ErrInvariant
+		}
+		cp := &s.checkpoints[cpHandle]
+		retiredCheckpoints = append(retiredCheckpoints, cpHandle)
+		removedDrills += int(cp.drillCount)
+	}
+
+	removedCheckpoints := len(retiredCheckpoints)
+	offsite := row.copyGeneration != 0
+	s.livePoints -= int(row.liveCheckpoints)
+	s.coveredPoints -= int(row.coveredLive)
+	s.drillRecords -= removedDrills
+	if row.copyGeneration == 0 {
+		s.pendingBackups--
+	} else {
+		s.offsiteCopies--
+	}
+
+	s.revision++
+	revision := s.revision
+	report := RetireReport{
+		Backup:      backup,
+		Checkpoints: removedCheckpoints,
+		Drills:      removedDrills,
+		Offsite:     offsite,
+		Scanned:     1,
+		Revision:    revision,
+	}
+
+	s.compactAfterRetireLocked(backupHandle, retiredCheckpoints)
+
+	s.stats.Retires++
+	s.stats.Backups = s.backupIndex.Len()
+	s.stats.Points = s.livePoints
+	s.stats.Scanned = 1
+	s.stats.Revision = revision
+	return report, nil
 }
 
-// Snapshot exports the ledger as opaque bytes.
-func (s *BackupOffsiteDrill) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+// compactAfterRetireLocked removes the retired backup and its checkpoint and
+// drill records in place, remaps moved handles, then rebuilds chains and the
+// compact identifier indexes. Retirement is outside the latency p99 path.
+func (s *BackupOffsiteDrill) compactAfterRetireLocked(retiredBackup uint32, retiredCPs []uint32) {
+	retiredSet := make(map[uint32]struct{}, len(retiredCPs))
+	for _, handle := range retiredCPs {
+		retiredSet[handle] = struct{}{}
+	}
+
+	lastBackup := uint32(len(s.backups) - 1)
+	if retiredBackup != lastBackup {
+		movedBackup := s.backups[lastBackup]
+		s.backups[retiredBackup] = movedBackup
+		for cpHandle := movedBackup.firstCheckpoint; cpHandle != invalidHandle; cpHandle = s.checkpoints[cpHandle].nextBackup {
+			if int(cpHandle) >= len(s.checkpoints) || s.checkpoints[cpHandle].backup != lastBackup {
+				break
+			}
+			s.checkpoints[cpHandle].backup = retiredBackup
+		}
+	}
+	s.backups = s.backups[:len(s.backups)-1]
+
+	cpRemap := make([]uint32, len(s.checkpoints))
+	for i := range cpRemap {
+		cpRemap[i] = invalidHandle
+	}
+	checkpointWrite := 0
+	for oldHandle, cp := range s.checkpoints {
+		if _, retired := retiredSet[uint32(oldHandle)]; retired {
+			continue
+		}
+		newHandle := uint32(checkpointWrite)
+		cp.firstDrill = invalidHandle
+		cp.lastDrill = invalidHandle
+		cp.drillCount = 0
+		cp.nextBackup = invalidHandle
+		s.checkpoints[checkpointWrite] = cp
+		cpRemap[oldHandle] = newHandle
+		checkpointWrite++
+	}
+	s.checkpoints = s.checkpoints[:checkpointWrite]
+
+	drillWrite := 0
+	for _, record := range s.drills {
+		if _, retired := retiredSet[record.checkpoint]; retired {
+			continue
+		}
+		newCheckpoint := cpRemap[record.checkpoint]
+		if newCheckpoint == invalidHandle {
+			continue
+		}
+		record.checkpoint = newCheckpoint
+		record.next = invalidHandle
+		s.drills[drillWrite] = record
+		drillWrite++
+	}
+	s.drills = s.drills[:drillWrite]
+
+	for i := range s.backups {
+		s.backups[i].firstCheckpoint = invalidHandle
+		s.backups[i].lastCheckpoint = invalidHandle
+	}
+	for checkpointHandle := range s.checkpoints {
+		cp := &s.checkpoints[checkpointHandle]
+		owner := &s.backups[cp.backup]
+		handle := uint32(checkpointHandle)
+		if owner.lastCheckpoint == invalidHandle {
+			owner.firstCheckpoint = handle
+			owner.lastCheckpoint = handle
+		} else {
+			s.checkpoints[owner.lastCheckpoint].nextBackup = handle
+			owner.lastCheckpoint = handle
+		}
+	}
+	for drillHandle := range s.drills {
+		record := &s.drills[drillHandle]
+		cp := &s.checkpoints[record.checkpoint]
+		handle := uint32(drillHandle)
+		if cp.firstDrill == invalidHandle {
+			cp.firstDrill = handle
+			cp.lastDrill = handle
+		} else {
+			s.drills[cp.lastDrill].next = handle
+			cp.lastDrill = handle
+		}
+		cp.drillCount++
+	}
+
+	s.backupIndex = buildStringIndex(len(s.backups), func(handle uint32) string {
+		return s.backups[handle].id
+	})
+	s.checkpointIndex = buildStringIndex(len(s.checkpoints), func(handle uint32) string {
+		return s.checkpoints[handle].id
+	})
+	s.recomputeAggregatesLocked()
 }
 
-// Restore replaces the whole ledger with one exported earlier. The bounds,
-// offsite generations, recoverable points, drill ledger and counters of the
-// snapshot are restored together; a malformed payload is rejected atomically.
-func (s *BackupOffsiteDrill) Restore(data []byte) error {
-	return errNotImplemented
-}
-
-// Validate checks the internal consistency of the ledger.
-func (s *BackupOffsiteDrill) Validate() error {
-	return errNotImplemented
-}
-
-// Summary reports the shape of the ledger.
 func (s *BackupOffsiteDrill) Summary() Summary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Summary{}
+	return Summary{
+		Backups:     s.backupIndex.Len(),
+		Offsite:     s.offsiteCopies,
+		Pending:     s.pendingBackups,
+		Checkpoints: s.livePoints,
+		Drills:      s.drillRecords,
+		Revision:    s.revision,
+	}
 }
 
-// Stats reports the counters of the ledger.
 func (s *BackupOffsiteDrill) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{}
+	s.stats.Backups = s.backupIndex.Len()
+	s.stats.Points = s.livePoints
+	s.stats.Revision = s.revision
+	return s.stats
 }
 
-// LastReplication reports the most recent accepted replication.
 func (s *BackupOffsiteDrill) LastReplication() ReplicationReceipt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return ReplicationReceipt{}
+	return s.lastReplication
 }
 
-// LastCheckpoint reports the most recent minted recoverable point.
 func (s *BackupOffsiteDrill) LastCheckpoint() CheckpointView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return CheckpointView{}
+	return s.lastCheckpoint
 }
 
-// LastRecover reports the most recent accepted recovery.
 func (s *BackupOffsiteDrill) LastRecover() RestoreReport {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return RestoreReport{}
+	return s.lastRecover
 }
 
-// LastDrill reports the most recent accepted drill record.
 func (s *BackupOffsiteDrill) LastDrill() DrillReceipt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return DrillReceipt{}
+	return s.lastDrill
 }
