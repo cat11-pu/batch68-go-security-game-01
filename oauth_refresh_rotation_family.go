@@ -2,12 +2,9 @@ package task
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
-
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the rotation ledger.
 var (
@@ -103,8 +100,9 @@ type LedgerStats struct {
 
 // accountEntry is one account and the chains opened for it.
 type accountEntry struct {
-	view     AccountView
-	chainIDs []string
+	view       AccountView
+	chainIDs   []string
+	liveChains int
 }
 
 // chainEntry is one rotation chain and its lease lineage.
@@ -139,27 +137,71 @@ func NewRotationLedger(limits Limits) *RotationLedger {
 	}
 }
 
-// ApplyLimits replaces the limits of the ledger.
+// ApplyLimits replaces the limits of the ledger. Degenerate limits are
+// rejected with ErrInvalidArgument and the active configuration is kept.
 func (l *RotationLedger) ApplyLimits(limits Limits) error {
-	return errNotImplemented
+	if !validLimits(limits) {
+		return ErrInvalidArgument
+	}
+	l.mu.Lock()
+	l.limits = limits
+	l.mu.Unlock()
+	return nil
 }
 
 // Limits returns the limits the ledger was built with.
 func (l *RotationLedger) Limits() Limits {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.limits
 }
 
 // EnrollAccount registers one account with its first device generation.
 func (l *RotationLedger) EnrollAccount(account, device string) (AccountView, error) {
-	return AccountView{}, errNotImplemented
+	if account == "" || device == "" {
+		return AccountView{}, ErrInvalidArgument
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, exists := l.accounts[account]; exists {
+		return AccountView{}, ErrAccountExists
+	}
+	if l.stats.Accounts >= l.limits.MaxAccounts {
+		return AccountView{}, ErrAccountCap
+	}
+	view := AccountView{
+		ID:               account,
+		Device:           device,
+		DeviceGeneration: 1,
+	}
+	l.accounts[account] = &accountEntry{view: view}
+	l.stats.Accounts++
+	return view, nil
 }
 
 // Account returns the public view of one account.
 func (l *RotationLedger) Account(account string) (AccountView, bool) {
-	return AccountView{}, false
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.accounts[account]
+	if !ok {
+		return AccountView{}, false
+	}
+	return entry.view, true
 }
 
 // Accounts lists every enrolled account in ascending order.
 func (l *RotationLedger) Accounts() []AccountView {
-	return nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ids := make([]string, 0, len(l.accounts))
+	for id := range l.accounts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	views := make([]AccountView, 0, len(ids))
+	for _, id := range ids {
+		views = append(views, l.accounts[id].view)
+	}
+	return views
 }
