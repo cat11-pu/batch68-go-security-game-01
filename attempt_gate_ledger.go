@@ -6,8 +6,7 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
+// errNotImplemented marks operations retained for source compatibility.
 var errNotImplemented = errors.New("not implemented")
 
 // Errors reported by the login attempt gate.
@@ -28,6 +27,8 @@ var (
 	ErrTicketStale          = errors.New("login ticket belongs to an older strike generation")
 	ErrTicketExpired        = errors.New("login ticket lease expired")
 	ErrTicketSettled        = errors.New("login ticket already settled")
+	ErrTicketVoided         = errors.New("login ticket voided")
+	ErrTicketCap            = errors.New("open ticket capacity exhausted")
 	ErrBudgetExhausted      = errors.New("attempt budget exhausted")
 	ErrBadLedger            = errors.New("malformed gate ledger")
 )
@@ -125,20 +126,23 @@ type GateStats struct {
 	Rejected     int
 }
 
-// principalEntry is one principal and the tickets that belong to it.
+// principalEntry is the single authoritative account for one principal. The
+// current ticket pointer and ordered ticket history make settlement O(1) and
+// keep every ladder, generation and budget decision on the same record.
 type principalEntry struct {
-	view       PrincipalView
-	tickets    map[string]bool
-	lastRefill int
+	view            PrincipalView
+	lastRefill      int
+	currentTicketID string
+	ticketIDs       []string
 }
 
-// sourceEntry is one attempt source and the tickets opened through it.
+// sourceEntry keeps source state and the small index of its live tickets.
 type sourceEntry struct {
-	view    SourceView
-	tickets map[string]bool
+	view          SourceView
+	openTicketIDs map[string]struct{}
 }
 
-// ticketEntry is one login ticket and its settlement state.
+// ticketEntry is one login ticket and its one-time settlement state.
 type ticketEntry struct {
 	ticket  Ticket
 	settled bool
@@ -148,14 +152,15 @@ type ticketEntry struct {
 // strike ladder, and drains a per-principal attempt budget that refills on the
 // logical clock.
 type AttemptGateLedger struct {
-	policy     GatePolicy
-	mu         sync.Mutex
-	now        int
-	seq        uint64
-	principals map[string]*principalEntry
-	sources    map[string]*sourceEntry
-	tickets    map[string]*ticketEntry
-	stats      GateStats
+	policy      GatePolicy
+	mu          sync.Mutex
+	now         int
+	seq         uint64
+	openTickets int
+	principals  map[string]*principalEntry
+	sources     map[string]*sourceEntry
+	tickets     map[string]*ticketEntry
+	stats       GateStats
 }
 
 // NewAttemptGateLedger builds an empty gate with the given policy.
@@ -168,55 +173,132 @@ func NewAttemptGateLedger(policy GatePolicy) *AttemptGateLedger {
 	}
 }
 
-// SetPolicy replaces the bounds and ladder of the gate.
+// SetPolicy replaces the bounds and ladder of the gate. An invalid policy is
+// rejected before the current policy is touched.
 func (g *AttemptGateLedger) SetPolicy(policy GatePolicy) error {
-	return errNotImplemented
+	if !validGatePolicy(policy) {
+		return ErrInvalidArgument
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.policy = policy
+	return nil
 }
 
 // Policy returns the policy the gate was built with.
 func (g *AttemptGateLedger) Policy() GatePolicy {
-	return GatePolicy{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.policy
 }
 
 // EnrollPrincipal adds one login principal with a full attempt budget.
 func (g *AttemptGateLedger) EnrollPrincipal(principal string) (PrincipalView, error) {
-	return PrincipalView{}, errNotImplemented
+	if principal == "" {
+		return PrincipalView{}, ErrInvalidArgument
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, exists := g.principals[principal]; exists {
+		return PrincipalView{}, ErrPrincipalExists
+	}
+	if len(g.principals) >= g.policy.MaxPrincipals {
+		g.stats.Rejected++
+		return PrincipalView{}, ErrPrincipalCap
+	}
+	view := PrincipalView{
+		Principal: principal,
+		Rung:      RungNormal,
+		StrikeGen: 0,
+		Budget:    g.policy.BudgetPerEpoch,
+		State:     PrincipalActive,
+	}
+	g.principals[principal] = &principalEntry{
+		view:       view,
+		lastRefill: g.now,
+		ticketIDs:  make([]string, 0),
+	}
+	return view, nil
 }
 
 // PrincipalAt returns the public view of one principal.
 func (g *AttemptGateLedger) PrincipalAt(principal string) (PrincipalView, bool) {
-	return PrincipalView{}, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	entry, ok := g.principals[principal]
+	if !ok {
+		return PrincipalView{}, false
+	}
+	g.refreshPrincipalLocked(entry)
+	return entry.view, true
 }
 
 // EnrollSource adds one attempt source.
 func (g *AttemptGateLedger) EnrollSource(source string) (SourceView, error) {
-	return SourceView{}, errNotImplemented
+	if source == "" {
+		return SourceView{}, ErrInvalidArgument
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, exists := g.sources[source]; exists {
+		return SourceView{}, ErrSourceExists
+	}
+	if len(g.sources) >= g.policy.MaxSources {
+		g.stats.Rejected++
+		return SourceView{}, ErrSourceCap
+	}
+	view := SourceView{Source: source, State: SourceActive}
+	g.sources[source] = &sourceEntry{
+		view:          view,
+		openTicketIDs: make(map[string]struct{}),
+	}
+	return view, nil
 }
 
 // SourceAt returns the public view of one source.
 func (g *AttemptGateLedger) SourceAt(source string) (SourceView, bool) {
-	return SourceView{}, false
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	entry, ok := g.sources[source]
+	if !ok {
+		return SourceView{}, false
+	}
+	return entry.view, true
 }
 
 // PrincipalCount reports how many principals are enrolled.
 func (g *AttemptGateLedger) PrincipalCount() int {
-	return 0
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.principals)
 }
 
 // Stats reports the counters of the gate.
 func (g *AttemptGateLedger) Stats() GateStats {
-	return GateStats{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.statsSnapshotLocked()
+}
+
+func (g *AttemptGateLedger) statsSnapshotLocked() GateStats {
+	stats := g.stats
+	stats.Principals = len(g.principals)
+	stats.Sources = len(g.sources)
+	stats.OpenTickets = g.openTickets
+	return stats
 }
 
 // gatePayload is the serialized form written by FreezeLedger.
 type gatePayload struct {
-	Policy     GatePolicy
-	Now        int
-	Seq        uint64
-	Principals []PrincipalView
-	Sources    []SourceView
-	Tickets    []Ticket
-	Stats      GateStats
+	Policy               GatePolicy
+	Now                  int
+	Seq                  uint64
+	Principals           []PrincipalView
+	Sources              []SourceView
+	Tickets              []Ticket
+	Stats                GateStats
+	PrincipalAnchors     map[string]int
+	PrincipalTicketOrder map[string][]string
 }
 
 // marshalGatePayload encodes one gate payload.
@@ -237,4 +319,22 @@ func validGatePolicy(policy GatePolicy) bool {
 		policy.FailureLimit > policy.ThrottleAfter &&
 		policy.HoldTicks > 0 &&
 		policy.LockoutTicks > 0
+}
+
+func validPrincipalState(state string) bool {
+	return state == PrincipalActive || state == PrincipalQuarantined
+}
+
+func validSourceState(state string) bool {
+	return state == SourceActive || state == SourceSuspended
+}
+
+func validTicketState(state string) bool {
+	return state == TicketOpen || state == TicketSettled ||
+		state == TicketExpired || state == TicketVoided
+}
+
+func validRung(rung string) bool {
+	return rung == RungNormal || rung == RungChallenge ||
+		rung == RungThrottle || rung == RungLocked
 }
