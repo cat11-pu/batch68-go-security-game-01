@@ -5,10 +5,6 @@ import (
 	"sync"
 )
 
-// errNotImplemented marks every operation whose behaviour still has to be
-// supplied.
-var errNotImplemented = errors.New("not implemented")
-
 // Errors reported by the lock admission ledger.
 var (
 	ErrInvalidArgument   = errors.New("invalid argument")
@@ -122,24 +118,32 @@ type LedgerStats struct {
 // would close a directed cycle is refused as a whole; no transaction is
 // selected as a victim and the graph is kept acyclic at admission time.
 type AdmissionLedger struct {
-	cfg           AdmissionConfig
-	mu            sync.Mutex
-	epoch         uint64
-	seq           uint64
-	tickets       map[string]*ticketRecord
-	edges         map[string]*edgeRecord
-	locks         map[string]*lockRecord
-	grants        int
-	expirations   int
-	rejections    int
-	cycleRefusals int
-	stats         LedgerStats
+	cfg AdmissionConfig
+	mu  sync.Mutex
+
+	epoch     uint64
+	ticketSeq uint64
+	edgeSeq   uint64
+	grantSeq  uint64
+
+	tickets     map[string]*ticketRecord
+	edges       map[string]*edgeRecord
+	locks       map[string]*lockRecord
+	ownerActive map[string]string
+
+	index *waitGraphIndex
+	stats LedgerStats
 }
 
 // ticketRecord is one ticket and the state that is not part of its public
 // view.
 type ticketRecord struct {
 	ticket Ticket
+
+	held      map[string]struct{}
+	heldOrder []string
+	queue     *queueNode
+	node      int
 }
 
 // edgeRecord is one wait edge and the state that is not part of its public
@@ -150,35 +154,78 @@ type edgeRecord struct {
 
 // lockRecord is one lock and its admission queue.
 type lockRecord struct {
-	view  LockView
-	queue []string
+	view LockView
+	head *queueNode
+	tail *queueNode
+	node int
+}
+
+// queueNode keeps the wait queue of one lock in admission order. Tickets are
+// linked so withdrawing an arbitrary waiter is constant time.
+type queueNode struct {
+	ticketID string
+	lock     *lockRecord
+	prev     *queueNode
+	next     *queueNode
 }
 
 // NewAdmissionLedger builds an empty ledger with the given bounds.
 func NewAdmissionLedger(cfg AdmissionConfig) *AdmissionLedger {
+	ticketHint, lockHint := cfg.MaxTickets, cfg.MaxLocks
+	if ticketHint < 0 {
+		ticketHint = 0
+	}
+	if lockHint < 0 {
+		lockHint = 0
+	}
 	return &AdmissionLedger{
-		cfg:     cfg,
-		epoch:   1,
-		seq:     1,
-		tickets: make(map[string]*ticketRecord),
-		edges:   make(map[string]*edgeRecord),
-		locks:   make(map[string]*lockRecord),
+		cfg:         cfg,
+		epoch:       1,
+		ticketSeq:   1,
+		edgeSeq:     1,
+		grantSeq:    1,
+		tickets:     make(map[string]*ticketRecord, ticketHint),
+		edges:       make(map[string]*edgeRecord, ticketHint),
+		locks:       make(map[string]*lockRecord, lockHint),
+		ownerActive: make(map[string]string),
+		index:       newWaitGraphIndex(ticketHint + lockHint + 1),
 	}
 }
 
 // ApplyLimits replaces the bounds of the ledger.
 func (l *AdmissionLedger) ApplyLimits(cfg AdmissionConfig) error {
-	return errNotImplemented
+	if !validAdmissionConfig(cfg) {
+		return ErrInvalidArgument
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if cfg.MaxTickets < len(l.tickets) || cfg.MaxLocks < len(l.locks) {
+		return ErrInvalidArgument
+	}
+	for _, lock := range l.locks {
+		if lock.view.QueueDepth > cfg.MaxQueueDepth {
+			return ErrInvalidArgument
+		}
+	}
+
+	l.cfg = cfg
+	return nil
 }
 
 // Limits returns the bounds the ledger was built with.
 func (l *AdmissionLedger) Limits() AdmissionConfig {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.cfg
 }
 
 // Epoch reports the current admission epoch.
 func (l *AdmissionLedger) Epoch() uint64 {
-	return 0
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.epoch
 }
 
 // validAdmissionConfig reports whether the bounds are usable.
